@@ -1,6 +1,6 @@
 # memrie
 
-Memory for any agent harness. Rust rewrite (v0.3.0) of `memrie-cli` 0.2.x:
+Memory for any agent harness. Rust rewrite (v0.1.0) of `memrie-cli` 0.2.x:
 one static binary, no bun, no node_modules. Full surface parity with 0.2.4.
 
 - **Memory tiers** - working (RAM, token-bounded), episodic (sqlite, importance
