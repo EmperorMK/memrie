@@ -62,4 +62,4 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex (were Bun.hash). New ids differ from ids the TS
   version generated; dedup is by normalized text, so facts still dedupe.
-- `serve` health reports the same `0.2.0` version string as the TS build.
+- `serve` health reports the binary version (`0.1.0`).
