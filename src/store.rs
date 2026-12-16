@@ -112,15 +112,97 @@ impl SqliteStore {
                 day TEXT PRIMARY KEY,
                 hits INTEGER DEFAULT 0,
                 misses INTEGER DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                id UNINDEXED, text, tokenize='porter unicode61'
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                id UNINDEXED, summary, raw, tokenize='porter unicode61'
             );",
         )
         .expect("init memrie db");
+        // Additive migration: databases created before FTS existed open
+        // as-is and get backfilled here. Orphaned index rows (from any
+        // delete path) are pruned so the index never outlives its row.
+        let _ = conn.execute_batch(
+            "INSERT INTO facts_fts(id, text)
+                 SELECT id, text FROM facts
+                 WHERE id NOT IN (SELECT id FROM facts_fts);
+             DELETE FROM facts_fts WHERE id NOT IN (SELECT id FROM facts);
+             INSERT INTO episodes_fts(id, summary, raw)
+                 SELECT id, summary, raw FROM episodes
+                 WHERE id NOT IN (SELECT id FROM episodes_fts);
+             DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes);",
+        );
         SqliteStore { conn: Mutex::new(conn) }
     }
 }
 
 pub fn hash_id(s: &str) -> String {
     fnv64(s)
+}
+
+/// Turn a natural-language query into a safe FTS5 MATCH expression.
+/// Terms are extracted as alphanumeric tokens, stopwords dropped, each
+/// term quoted, and terms ORed so a question recalls facts that share
+/// any meaningful word (porter stemming makes prefers/preference match).
+/// Raw user input never reaches MATCH syntax, so quotes, operators and
+/// other FTS5 punctuation cannot break or inject into the query.
+/// Returns None when no usable term remains (empty or symbol-only).
+pub fn fts_query(q: &str) -> Option<String> {
+    const STOPWORDS: &[&str] = &[
+        "a", "an", "the", "what", "which", "who", "whom", "when", "where",
+        "why", "how", "is", "are", "was", "were", "do", "does", "did",
+        "can", "could", "should", "would", "will", "shall", "may", "might",
+        "i", "me", "my", "we", "our", "you", "your", "he", "she", "it",
+        "they", "them", "this", "that", "these", "those", "of", "to", "in",
+        "on", "at", "for", "with", "about", "and", "or", "but", "if",
+        "then", "than", "so", "as", "by", "from", "into", "please", "tell",
+    ];
+    let mut terms: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, terms: &mut Vec<String>| {
+        if cur.chars().count() >= 2 && !STOPWORDS.contains(&cur.as_str()) {
+            if !terms.contains(cur) {
+                terms.push(cur.clone());
+            }
+        }
+        cur.clear();
+    };
+    for ch in q.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            cur.extend(ch.to_lowercase());
+        } else {
+            flush(&mut cur, &mut terms);
+        }
+        if terms.len() >= 32 {
+            break;
+        }
+    }
+    flush(&mut cur, &mut terms);
+    if terms.is_empty() {
+        return None;
+    }
+    Some(
+        terms
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
+}
+
+/// Escape a literal substring for a LIKE ... ESCAPE '\\' fallback.
+fn like_pattern(q: &str) -> String {
+    let mut out = String::from("%");
+    for ch in q.trim().chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
 }
 
 impl Store for SqliteStore {
@@ -134,6 +216,10 @@ impl Store for SqliteStore {
         let _ = c.execute(
             "INSERT INTO episodes(id, at, summary, raw, importance) VALUES(?,?,?,?,?)",
             rusqlite::params![id, at, summary, raw, importance],
+        );
+        let _ = c.execute(
+            "INSERT INTO episodes_fts(id, summary, raw) VALUES(?,?,?)",
+            rusqlite::params![id, summary, raw],
         );
     }
 
@@ -160,6 +246,7 @@ impl Store for SqliteStore {
         let c = self.conn.lock().unwrap();
         for id in ids {
             let _ = c.execute("DELETE FROM episodes WHERE id = ?", [id]);
+            let _ = c.execute("DELETE FROM episodes_fts WHERE id = ?", [id]);
         }
     }
 
@@ -175,6 +262,10 @@ impl Store for SqliteStore {
         let _ = c.execute(
             "DELETE FROM episodes WHERE id IN (SELECT id FROM episodes ORDER BY importance ASC, at ASC LIMIT ?)",
             [excess],
+        );
+        let _ = c.execute(
+            "DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes)",
+            [],
         );
     }
 
@@ -199,14 +290,47 @@ impl Store for SqliteStore {
 
     fn episodic_search(&self, q: &str, limit: usize) -> Vec<EpisodeRow> {
         let c = self.conn.lock().unwrap();
-        let like = format!("%{}%", q);
+        if let Some(match_q) = fts_query(q) {
+            // BM25 over summary (weighted higher) and raw, with small
+            // importance and recency boosts that cannot dominate relevance.
+            let sql = "SELECT e.id, e.at, e.summary, e.raw, e.importance
+                       FROM episodes_fts f JOIN episodes e ON e.id = f.id
+                       WHERE episodes_fts MATCH ?1
+                       ORDER BY (bm25(episodes_fts, 0.0, 2.0, 1.0)
+                                 - e.importance * 0.3
+                                 - CASE WHEN julianday('now') - julianday(e.at) < 30
+                                        THEN (30 - (julianday('now') - julianday(e.at))) * 0.005
+                                        ELSE 0 END) ASC
+                       LIMIT ?2";
+            if let Ok(mut stmt) = c.prepare(sql) {
+                let rows: Vec<EpisodeRow> = stmt
+                    .query_map(rusqlite::params![match_q, limit as i64], |r| {
+                        Ok(EpisodeRow {
+                            id: r.get(0)?,
+                            at: r.get(1)?,
+                            summary: r.get(2)?,
+                            raw: r.get(3)?,
+                            importance: r.get(4)?,
+                        })
+                    })
+                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default();
+                if !rows.is_empty() {
+                    return rows;
+                }
+            }
+        }
+        // Fallback for empty, symbol-only, or no-FTS-hit queries.
+        let like = like_pattern(q);
         let mut stmt = c
             .prepare(
-                "SELECT id, at, summary, raw, importance FROM episodes WHERE summary LIKE ?1 OR raw LIKE ?2 ORDER BY at DESC LIMIT ?3",
+                "SELECT id, at, summary, raw, importance FROM episodes
+                 WHERE summary LIKE ?1 ESCAPE '\\' OR raw LIKE ?1 ESCAPE '\\'
+                 ORDER BY at DESC LIMIT ?2",
             )
             .unwrap();
         let rows = stmt
-            .query_map(rusqlite::params![like, like, limit as i64], |r| {
+            .query_map(rusqlite::params![like, limit as i64], |r| {
                 Ok(EpisodeRow {
                     id: r.get(0)?,
                     at: r.get(1)?,
@@ -240,30 +364,65 @@ impl Store for SqliteStore {
             "INSERT INTO facts(id, text, source, created_at, recall_count, pinned) VALUES(?,?,?,?,1,0)",
             rusqlite::params![id, text, source, created_at],
         );
+        let _ = c.execute(
+            "INSERT INTO facts_fts(id, text) VALUES(?,?)",
+            rusqlite::params![id, text],
+        );
     }
 
     fn semantic_recall(&self, q: &str, limit: usize) -> Vec<FactRow> {
         let c = self.conn.lock().unwrap();
-        let like = format!("%{}%", q);
-        let mut stmt = c
-            .prepare(
-                "SELECT id, text, source, created_at, recall_count, pinned FROM facts WHERE text LIKE ?1 ORDER BY pinned DESC, recall_count DESC LIMIT ?2",
-            )
-            .unwrap();
-        let mut rows: Vec<FactRow> = stmt
-            .query_map(rusqlite::params![like, limit as i64], |r| {
-                Ok(FactRow {
-                    id: r.get(0)?,
-                    text: r.get(1)?,
-                    source: r.get(2)?,
-                    created_at: r.get(3)?,
-                    recall_count: r.get(4)?,
-                    pinned: r.get(5)?,
-                })
-            })
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect();
+        let mut rows: Vec<FactRow> = Vec::new();
+        if let Some(match_q) = fts_query(q) {
+            // BM25 relevance first. Pin and recall_count are small boosts
+            // only, so a frequently recalled or pinned weak match cannot
+            // outrank a strongly relevant fact.
+            let sql = "SELECT f.id, f.text, f.source, f.created_at, f.recall_count, f.pinned
+                       FROM facts_fts ft JOIN facts f ON f.id = ft.id
+                       WHERE facts_fts MATCH ?1
+                       ORDER BY (bm25(facts_fts)
+                                 - f.pinned * 0.5
+                                 - MIN(f.recall_count, 10) * 0.02) ASC
+                       LIMIT ?2";
+            if let Ok(mut stmt) = c.prepare(sql) {
+                rows = stmt
+                    .query_map(rusqlite::params![match_q, limit as i64], |r| {
+                        Ok(FactRow {
+                            id: r.get(0)?,
+                            text: r.get(1)?,
+                            source: r.get(2)?,
+                            created_at: r.get(3)?,
+                            recall_count: r.get(4)?,
+                            pinned: r.get(5)?,
+                        })
+                    })
+                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default();
+            }
+        }
+        if rows.is_empty() {
+            // Fallback for empty, symbol-only, or no-FTS-hit queries.
+            let like = like_pattern(q);
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT id, text, source, created_at, recall_count, pinned FROM facts
+                 WHERE text LIKE ?1 ESCAPE '\\'
+                 ORDER BY pinned DESC, recall_count DESC LIMIT ?2",
+            ) {
+                rows = stmt
+                    .query_map(rusqlite::params![like, limit as i64], |r| {
+                        Ok(FactRow {
+                            id: r.get(0)?,
+                            text: r.get(1)?,
+                            source: r.get(2)?,
+                            created_at: r.get(3)?,
+                            recall_count: r.get(4)?,
+                            pinned: r.get(5)?,
+                        })
+                    })
+                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default();
+            }
+        }
         for row in &rows {
             let _ = c.execute("UPDATE facts SET recall_count = recall_count + 1 WHERE id = ?", [&row.id]);
         }
@@ -318,6 +477,10 @@ impl Store for SqliteStore {
         let _ = c.execute(
             "DELETE FROM facts WHERE id IN (SELECT id FROM facts WHERE pinned = 0 ORDER BY recall_count ASC, created_at ASC LIMIT ?)",
             [excess],
+        );
+        let _ = c.execute(
+            "DELETE FROM facts_fts WHERE id NOT IN (SELECT id FROM facts)",
+            [],
         );
     }
 

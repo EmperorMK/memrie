@@ -18,6 +18,11 @@ impl EpisodicMemory {
     pub fn add(&self, raw: &str, summary: &str, importance: f64) -> String {
         let id = fnv64(&format!("{}{}", raw, now_millis()));
         self.store.episodic_insert(&id, &now_iso(), summary, raw, importance);
+        // Over capacity: compress the oldest episodes into one summary
+        // episode first, then evict by importance if still over.
+        if self.store.episodic_count() > self.max_episodes as i64 {
+            self.compress(self.max_episodes);
+        }
         self.evict_if_needed();
         id
     }

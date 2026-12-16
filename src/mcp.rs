@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::context::BuildInput;
 use crate::Memrie;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 fn tools_json() -> Value {
     json!({

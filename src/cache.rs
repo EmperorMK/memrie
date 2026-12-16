@@ -44,6 +44,8 @@ impl EmbeddingCache {
     }
 
     pub fn lookup(&self, query: &str, threshold: Option<f64>) -> LookupResult {
+        // 7-day TTL: expired entries are evicted before they can hit.
+        self.evict_expired(None);
         let threshold = threshold.unwrap_or(SIMILARITY_THRESHOLD);
         let q_emb = match self.embedder.embed(query) {
             Ok(v) => v,
@@ -93,6 +95,7 @@ impl EmbeddingCache {
     }
 
     pub fn store(&self, query: &str, answer: &str) -> Result<CacheEntry, String> {
+        self.evict_expired(None);
         let emb = self.embedder.embed(query)?;
         let id = fnv64(&format!("{}{}", query, answer));
         let now = now_iso();
