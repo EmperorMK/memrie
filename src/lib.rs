@@ -3,6 +3,7 @@ pub mod cli;
 pub mod context;
 pub mod embedder;
 pub mod extract;
+pub mod keyed;
 pub mod mcp;
 pub mod mem;
 pub mod serve;
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use cache::{CacheEntry, EmbeddingCache, LookupResult};
 use context::{build_context, BuildInput, ContextPacket};
 use embedder::Embedder;
+use keyed::KeyedMemory;
 use mem::episodic::EpisodicMemory;
 use mem::semantic::SemanticMemory;
 use mem::working::WorkingMemory;
@@ -26,6 +28,7 @@ pub struct Memrie {
     pub working: Mutex<WorkingMemory>,
     pub episodic: EpisodicMemory,
     pub semantic: SemanticMemory,
+    pub keyed: KeyedMemory,
     pub cache: EmbeddingCache,
 }
 
@@ -35,6 +38,7 @@ impl Memrie {
             working: Mutex::new(WorkingMemory::new(6000)),
             episodic: EpisodicMemory::new(store.clone()),
             semantic: SemanticMemory::new(store.clone()),
+            keyed: KeyedMemory::new(store.clone()),
             cache: EmbeddingCache::new(store, embedder),
         }
     }
@@ -55,6 +59,52 @@ impl Memrie {
         let mut memory_parts: Vec<String> = vec![input.memory.clone().unwrap_or_default()];
         if !fact_block.is_empty() {
             memory_parts.push(format!("## Recalled facts\n{}", fact_block));
+        }
+        // Certain answers over keyed facts. Determined values enter as
+        // facts. Undetermined keys are marked undetermined with their
+        // conflicting values, never presented as a settled fact.
+        let answers = self.keyed.all_answers(50);
+        if !answers.is_empty() {
+            let mut lines: Vec<String> = Vec::new();
+            for a in &answers {
+                let label = if a.scope.is_empty() {
+                    a.key.clone()
+                } else {
+                    format!("[{}] {}", a.scope, a.key)
+                };
+                match a.status.as_str() {
+                    "determined" => lines.push(format!(
+                        "- {} = {}",
+                        label,
+                        a.value.clone().unwrap_or_default()
+                    )),
+                    "undetermined" => {
+                        let conflicts: Vec<String> = a
+                            .evidence
+                            .iter()
+                            .map(|v| {
+                                if v.tombstone {
+                                    "(deleted)".to_string()
+                                } else {
+                                    v.value.clone().unwrap_or_default()
+                                }
+                            })
+                            .collect();
+                        lines.push(format!(
+                            "- {}: undetermined, conflicting stored values: {}. Do not assume one.",
+                            label,
+                            conflicts.join(", ")
+                        ));
+                    }
+                    _ => {} // not_stored keys stay out of the packet
+                }
+            }
+            if !lines.is_empty() {
+                memory_parts.push(format!(
+                    "## Keyed facts (certain answers)\n{}",
+                    lines.join("\n")
+                ));
+            }
         }
         let memory = memory_parts
             .into_iter()

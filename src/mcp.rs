@@ -1,5 +1,5 @@
 // Memrie MCP server (stdio transport, newline-delimited JSON-RPC 2.0)
-// Port of src/mcp.ts: 7 tools for any MCP client.
+// Port of src/mcp.ts, extended with keyed-fact certain-answer tools.
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::context::BuildInput;
 use crate::Memrie;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 fn tools_json() -> Value {
     json!({
@@ -129,6 +129,61 @@ fn tools_json() -> Value {
                     },
                     "required": ["content"]
                 }
+            },
+            {
+                "name": "memrie_fact_set",
+                "description": "Append a version of a keyed fact (e.g. user.city). Conflicts are decided by trust and valid time, never by arrival order. Returns the stored version.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string", "description": "Fact key, e.g. user.city" },
+                        "value": { "type": "string" },
+                        "source": { "type": "string", "description": "Where this version came from" },
+                        "trust": { "type": "number", "description": "Source trust, higher wins. Default 0" },
+                        "valid_from": { "description": "Epoch seconds or YYYY-MM-DD. Omit for an undated version, which stays incomparable at equal trust" },
+                        "scope": { "type": "string", "description": "Namespace, default empty" }
+                    },
+                    "required": ["key", "value"]
+                }
+            },
+            {
+                "name": "memrie_fact_get",
+                "description": "Certain answer for a keyed fact: determined with a value, not_stored, or undetermined with the maximal conflicting versions as evidence. Never picks a silent winner.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "scope": { "type": "string" }
+                    },
+                    "required": ["key"]
+                }
+            },
+            {
+                "name": "memrie_fact_delete",
+                "description": "Append a deletion tombstone version for a keyed fact. The tombstone competes under the same trust and valid-time priority as values.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "source": { "type": "string" },
+                        "trust": { "type": "number" },
+                        "valid_from": { "description": "Epoch seconds or YYYY-MM-DD" },
+                        "scope": { "type": "string" }
+                    },
+                    "required": ["key"]
+                }
+            },
+            {
+                "name": "memrie_fact_history",
+                "description": "All stored versions of a keyed fact, oldest first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "scope": { "type": "string" }
+                    },
+                    "required": ["key"]
+                }
             }
         ]
     })
@@ -140,6 +195,18 @@ fn text_result(v: Value) -> Value {
 
 fn error_result(msg: String) -> Value {
     json!({ "content": [{ "type": "text", "text": format!("Error: {}", msg) }], "isError": true })
+}
+
+fn fact_valid_from(a: &serde_json::Map<String, Value>) -> Result<Option<i64>, String> {
+    match a.get("valid_from") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| "valid_from must be epoch seconds or a date".to_string()),
+        Some(Value::String(d)) => crate::keyed::parse_valid_from(d).map(Some),
+        Some(_) => Err("valid_from must be epoch seconds or a date".to_string()),
+    }
 }
 
 fn call_tool(memrie: &Memrie, name: &str, args: &Value) -> Value {
@@ -187,7 +254,9 @@ fn call_tool(memrie: &Memrie, name: &str, args: &Value) -> Value {
                 return error_result("query is required".into());
             };
             let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            text_result(serde_json::to_value(memrie.semantic.recall(query, limit)).unwrap_or(json!([])))
+            text_result(
+                serde_json::to_value(memrie.semantic.recall(query, limit)).unwrap_or(json!([])),
+            )
         }
         "memrie_episodic_add" => {
             let Some(raw) = a.get("raw").and_then(|v| v.as_str()) else {
@@ -214,6 +283,57 @@ fn call_tool(memrie: &Memrie, name: &str, args: &Value) -> Value {
             let working = memrie.working.lock().unwrap().all();
             text_result(json!({ "working": working }))
         }
+        "memrie_fact_set" => {
+            let (Some(key), Some(value)) = (
+                a.get("key").and_then(|v| v.as_str()),
+                a.get("value").and_then(|v| v.as_str()),
+            ) else {
+                return error_result("key and value are required".into());
+            };
+            let scope = a.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let source = a.get("source").and_then(|v| v.as_str()).unwrap_or("mcp");
+            let trust = a.get("trust").and_then(|v| v.as_i64()).unwrap_or(0);
+            let valid_from = match fact_valid_from(&a) {
+                Ok(v) => v,
+                Err(e) => return error_result(e),
+            };
+            let version = memrie
+                .keyed
+                .set(scope, key, value, source, trust, valid_from);
+            text_result(serde_json::to_value(version).unwrap_or(json!({})))
+        }
+        "memrie_fact_get" => {
+            let Some(key) = a.get("key").and_then(|v| v.as_str()) else {
+                return error_result("key is required".into());
+            };
+            let scope = a.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            text_result(serde_json::to_value(memrie.keyed.get(scope, key)).unwrap_or(json!({})))
+        }
+        "memrie_fact_delete" => {
+            let Some(key) = a.get("key").and_then(|v| v.as_str()) else {
+                return error_result("key is required".into());
+            };
+            let scope = a.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let source = a.get("source").and_then(|v| v.as_str()).unwrap_or("mcp");
+            let trust = a.get("trust").and_then(|v| v.as_i64()).unwrap_or(0);
+            let valid_from = match fact_valid_from(&a) {
+                Ok(v) => v,
+                Err(e) => return error_result(e),
+            };
+            let version = memrie.keyed.delete(scope, key, source, trust, valid_from);
+            text_result(serde_json::to_value(version).unwrap_or(json!({})))
+        }
+        "memrie_fact_history" => {
+            let Some(key) = a.get("key").and_then(|v| v.as_str()) else {
+                return error_result("key is required".into());
+            };
+            let scope = a.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            text_result(json!({
+                "scope": scope,
+                "key": key,
+                "versions": memrie.keyed.history(scope, key),
+            }))
+        }
         other => error_result(format!("Unknown tool: {}", other)),
     }
 }
@@ -231,7 +351,10 @@ fn handle(memrie: &Memrie, method: &str, params: Option<&Value>) -> Result<Value
                 .and_then(|p| p.get("name"))
                 .and_then(|n| n.as_str())
                 .unwrap_or("");
-            let args = params.and_then(|p| p.get("arguments")).cloned().unwrap_or(json!({}));
+            let args = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or(json!({}));
             Ok(call_tool(memrie, name, &args))
         }
         "ping" => Ok(json!({})),
@@ -262,7 +385,9 @@ pub fn run(memrie: Arc<Memrie>) {
         let params = msg.get("params");
         let resp = match handle(&memrie, method, params) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+            Err((code, message)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+            }
         };
         let _ = writeln!(out, "{}", resp);
         let _ = out.flush();

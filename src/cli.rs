@@ -41,14 +41,20 @@ fn run_build(rest: &[String]) {
     };
     let mut docs: Vec<crate::context::Doc> = Vec::new();
     if let Some(path) = get_flag(rest, "--docs") {
-        match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+        {
             Some(d) => docs = d,
             None => eprintln!("Failed to read docs"),
         }
     }
     let mut tools: Vec<crate::context::ToolDef> = Vec::new();
     if let Some(path) = get_flag(rest, "--tools") {
-        match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+        {
             Some(t) => tools = t,
             None => eprintln!("Failed to read tools"),
         }
@@ -109,7 +115,8 @@ fn run_cache(rest: &[String]) {
         "stats" => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&memrie.cache.stats()).unwrap_or_else(|_| "{}".to_string())
+                serde_json::to_string_pretty(&memrie.cache.stats())
+                    .unwrap_or_else(|_| "{}".to_string())
             );
         }
         _ => {
@@ -140,7 +147,9 @@ fn run_memory(rest: &[String]) {
         }
         "episodic" => {
             if let Some(a) = &add {
-                let id = memrie.episodic.add(a, &a.chars().take(200).collect::<String>(), 0.5);
+                let id = memrie
+                    .episodic
+                    .add(a, &a.chars().take(200).collect::<String>(), 0.5);
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({ "id": id }))
@@ -199,6 +208,77 @@ fn run_memory(rest: &[String]) {
     }
 }
 
+fn print_json<T: serde::Serialize>(v: &T) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".to_string())
+    );
+}
+
+fn run_fact(rest: &[String]) {
+    let memrie = Memrie::from_db(&db_path());
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+    let key = match get_flag(rest, "--key") {
+        Some(k) if !k.is_empty() => k,
+        _ => {
+            eprintln!("fact {}: --key is required", sub);
+            std::process::exit(1);
+        }
+    };
+    let scope = get_flag(rest, "--scope").unwrap_or_default();
+    let source = get_flag(rest, "--source").unwrap_or_else(|| "cli".to_string());
+    let trust: i64 = match get_flag(rest, "--trust") {
+        Some(t) => match t.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("fact {}: --trust must be an integer", sub);
+                std::process::exit(1);
+            }
+        },
+        None => 0,
+    };
+    let valid_from = match get_flag(rest, "--valid-from") {
+        Some(d) => match crate::keyed::parse_valid_from(&d) {
+            Ok(epoch) => Some(epoch),
+            Err(e) => {
+                eprintln!("fact {}: {}", sub, e);
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    match sub {
+        "set" => {
+            let Some(value) = get_flag(rest, "--value") else {
+                eprintln!("fact set: --value is required");
+                std::process::exit(1);
+            };
+            print_json(
+                &memrie
+                    .keyed
+                    .set(&scope, &key, &value, &source, trust, valid_from),
+            );
+        }
+        "get" => print_json(&memrie.keyed.get(&scope, &key)),
+        "delete" => {
+            print_json(
+                &memrie
+                    .keyed
+                    .delete(&scope, &key, &source, trust, valid_from),
+            );
+        }
+        "history" => print_json(&serde_json::json!({
+            "scope": scope,
+            "key": key,
+            "versions": memrie.keyed.history(&scope, &key),
+        })),
+        _ => {
+            eprintln!("fact: use set, get, delete, or history");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn run_serve(rest: &[String]) {
     let port = get_flag(rest, "--port")
         .or_else(|| std::env::var("PORT").ok())
@@ -207,7 +287,10 @@ fn run_serve(rest: &[String]) {
         .or_else(|| std::env::var("MEMRIE_DB").ok())
         .unwrap_or_else(|| "./memrie.db".to_string());
     let port_num: u16 = port.parse().unwrap_or(3000);
-    println!("Starting Memrie sidecar on http://localhost:{} (db: {})", port_num, db);
+    println!(
+        "Starting Memrie sidecar on http://localhost:{} (db: {})",
+        port_num, db
+    );
     serve::run(Arc::new(Memrie::from_db(&db)), port_num);
 }
 
@@ -222,6 +305,7 @@ pub fn main_cli() {
         Some("build") | Some("context") => run_build(&rest),
         Some("cache") => run_cache(&rest),
         Some("memory") => run_memory(&rest),
+        Some("fact") => run_fact(&rest),
         Some("serve") => run_serve(&rest),
         Some("mcp") => mcp::run(Arc::new(Memrie::from_db(&db_path()))),
         Some(other) => {

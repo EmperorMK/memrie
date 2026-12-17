@@ -42,6 +42,19 @@ pub struct CacheRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct KeyedRow {
+    pub id: String,
+    pub scope: String,
+    pub key: String,
+    pub value: Option<String>,
+    pub tombstone: i64,
+    pub source: String,
+    pub trust: i64,
+    pub valid_from: Option<i64>,
+    pub recorded_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatsDay {
     pub day: String,
     pub hits: i64,
@@ -74,6 +87,10 @@ pub trait Store: Send + Sync {
     fn cache_stats_days(&self, limit: usize) -> Vec<StatsDay>;
     fn cache_totals(&self) -> (i64, i64);
     fn cache_evict_expired(&self, cutoff: &str);
+    // keyed facts (certain answers)
+    fn keyed_insert(&self, row: &KeyedRow);
+    fn keyed_versions(&self, scope: &str, key: &str) -> Vec<KeyedRow>;
+    fn keyed_keys(&self, limit: usize) -> Vec<(String, String)>;
 }
 
 pub struct SqliteStore {
@@ -113,6 +130,19 @@ impl SqliteStore {
                 hits INTEGER DEFAULT 0,
                 misses INTEGER DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS keyed_facts (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT '',
+                key TEXT NOT NULL,
+                value TEXT,
+                tombstone INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL,
+                trust INTEGER NOT NULL DEFAULT 0,
+                valid_from INTEGER,
+                recorded_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS keyed_facts_scope_key
+                ON keyed_facts(scope, key);
             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
                 id UNINDEXED, text, tokenize='porter unicode61'
             );
@@ -134,7 +164,9 @@ impl SqliteStore {
                  WHERE id NOT IN (SELECT id FROM episodes_fts);
              DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes);",
         );
-        SqliteStore { conn: Mutex::new(conn) }
+        SqliteStore {
+            conn: Mutex::new(conn),
+        }
     }
 }
 
@@ -151,13 +183,12 @@ pub fn hash_id(s: &str) -> String {
 /// Returns None when no usable term remains (empty or symbol-only).
 pub fn fts_query(q: &str) -> Option<String> {
     const STOPWORDS: &[&str] = &[
-        "a", "an", "the", "what", "which", "who", "whom", "when", "where",
-        "why", "how", "is", "are", "was", "were", "do", "does", "did",
-        "can", "could", "should", "would", "will", "shall", "may", "might",
-        "i", "me", "my", "we", "our", "you", "your", "he", "she", "it",
-        "they", "them", "this", "that", "these", "those", "of", "to", "in",
-        "on", "at", "for", "with", "about", "and", "or", "but", "if",
-        "then", "than", "so", "as", "by", "from", "into", "please", "tell",
+        "a", "an", "the", "what", "which", "who", "whom", "when", "where", "why", "how", "is",
+        "are", "was", "were", "do", "does", "did", "can", "could", "should", "would", "will",
+        "shall", "may", "might", "i", "me", "my", "we", "our", "you", "your", "he", "she", "it",
+        "they", "them", "this", "that", "these", "those", "of", "to", "in", "on", "at", "for",
+        "with", "about", "and", "or", "but", "if", "then", "than", "so", "as", "by", "from",
+        "into", "please", "tell",
     ];
     let mut terms: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -208,7 +239,8 @@ fn like_pattern(q: &str) -> String {
 impl Store for SqliteStore {
     fn episodic_count(&self) -> i64 {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0)).unwrap_or(0)
+        c.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))
+            .unwrap_or(0)
     }
 
     fn episodic_insert(&self, id: &str, at: &str, summary: &str, raw: &str, importance: f64) {
@@ -226,7 +258,9 @@ impl Store for SqliteStore {
     fn episodic_oldest(&self, n: usize) -> Vec<EpisodeRow> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c
-            .prepare("SELECT id, at, summary, raw, importance FROM episodes ORDER BY at ASC LIMIT ?")
+            .prepare(
+                "SELECT id, at, summary, raw, importance FROM episodes ORDER BY at ASC LIMIT ?",
+            )
             .unwrap();
         let rows = stmt
             .query_map([n as i64], |r| {
@@ -272,7 +306,9 @@ impl Store for SqliteStore {
     fn episodic_recent(&self, limit: usize) -> Vec<EpisodeRow> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c
-            .prepare("SELECT id, at, summary, raw, importance FROM episodes ORDER BY at DESC LIMIT ?")
+            .prepare(
+                "SELECT id, at, summary, raw, importance FROM episodes ORDER BY at DESC LIMIT ?",
+            )
             .unwrap();
         let rows = stmt
             .query_map([limit as i64], |r| {
@@ -355,7 +391,10 @@ impl Store for SqliteStore {
 
     fn semantic_bump_recall(&self, id: &str) {
         let c = self.conn.lock().unwrap();
-        let _ = c.execute("UPDATE facts SET recall_count = recall_count + 1 WHERE id = ?", [id]);
+        let _ = c.execute(
+            "UPDATE facts SET recall_count = recall_count + 1 WHERE id = ?",
+            [id],
+        );
     }
 
     fn semantic_insert(&self, id: &str, text: &str, source: &str, created_at: &str) {
@@ -424,7 +463,10 @@ impl Store for SqliteStore {
             }
         }
         for row in &rows {
-            let _ = c.execute("UPDATE facts SET recall_count = recall_count + 1 WHERE id = ?", [&row.id]);
+            let _ = c.execute(
+                "UPDATE facts SET recall_count = recall_count + 1 WHERE id = ?",
+                [&row.id],
+            );
         }
         for row in &mut rows {
             row.recall_count += 1;
@@ -456,19 +498,26 @@ impl Store for SqliteStore {
 
     fn semantic_pin(&self, id: &str, pinned: i64) {
         let c = self.conn.lock().unwrap();
-        let _ = c.execute("UPDATE facts SET pinned = ?1 WHERE id = ?2", rusqlite::params![pinned, id]);
+        let _ = c.execute(
+            "UPDATE facts SET pinned = ?1 WHERE id = ?2",
+            rusqlite::params![pinned, id],
+        );
     }
 
     fn semantic_unpinned_count(&self) -> i64 {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT COUNT(*) FROM facts WHERE pinned = 0", [], |r| r.get(0))
-            .unwrap_or(0)
+        c.query_row("SELECT COUNT(*) FROM facts WHERE pinned = 0", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0)
     }
 
     fn semantic_evict(&self, keep: i64) {
         let c = self.conn.lock().unwrap();
         let count: i64 = c
-            .query_row("SELECT COUNT(*) FROM facts WHERE pinned = 0", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM facts WHERE pinned = 0", [], |r| {
+                r.get(0)
+            })
             .unwrap_or(0);
         if count <= keep {
             return;
@@ -528,9 +577,15 @@ impl Store for SqliteStore {
             [day],
         );
         if hit {
-            let _ = c.execute("UPDATE cache_stats SET hits = hits + 1 WHERE day = ?1", [day]);
+            let _ = c.execute(
+                "UPDATE cache_stats SET hits = hits + 1 WHERE day = ?1",
+                [day],
+            );
         } else {
-            let _ = c.execute("UPDATE cache_stats SET misses = misses + 1 WHERE day = ?1", [day]);
+            let _ = c.execute(
+                "UPDATE cache_stats SET misses = misses + 1 WHERE day = ?1",
+                [day],
+            );
         }
     }
 
@@ -541,7 +596,11 @@ impl Store for SqliteStore {
             .unwrap();
         let rows = stmt
             .query_map([limit as i64], |r| {
-                Ok(StatsDay { day: r.get(0)?, hits: r.get(1)?, misses: r.get(2)? })
+                Ok(StatsDay {
+                    day: r.get(0)?,
+                    hits: r.get(1)?,
+                    misses: r.get(2)?,
+                })
             })
             .unwrap();
         rows.filter_map(|r| r.ok()).collect()
@@ -549,14 +608,74 @@ impl Store for SqliteStore {
 
     fn cache_totals(&self) -> (i64, i64) {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT COUNT(*), COALESCE(SUM(hits), 0) FROM cache", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(hits), 0) FROM cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap_or((0, 0))
     }
 
     fn cache_evict_expired(&self, cutoff: &str) {
         let c = self.conn.lock().unwrap();
         let _ = c.execute("DELETE FROM cache WHERE last_hit < ?1", [cutoff]);
+    }
+
+    fn keyed_insert(&self, row: &KeyedRow) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "INSERT INTO keyed_facts(id, scope, key, value, tombstone, source, trust, valid_from, recorded_at)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                row.id, row.scope, row.key, row.value, row.tombstone,
+                row.source, row.trust, row.valid_from, row.recorded_at
+            ],
+        );
+    }
+
+    fn keyed_versions(&self, scope: &str, key: &str) -> Vec<KeyedRow> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT id, scope, key, value, tombstone, source, trust, valid_from, recorded_at
+             FROM keyed_facts WHERE scope = ?1 AND key = ?2
+             ORDER BY rowid ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(rusqlite::params![scope, key], |r| {
+            Ok(KeyedRow {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                key: r.get(2)?,
+                value: r.get(3)?,
+                tombstone: r.get(4)?,
+                source: r.get(5)?,
+                trust: r.get(6)?,
+                valid_from: r.get(7)?,
+                recorded_at: r.get(8)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn keyed_keys(&self, limit: usize) -> Vec<(String, String)> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT DISTINCT scope, key FROM keyed_facts ORDER BY scope ASC, key ASC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        match rows {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
     }
 }

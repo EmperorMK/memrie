@@ -61,7 +61,10 @@ fn handle_conn(memrie: Arc<Memrie>, stream: std::net::TcpStream) -> std::io::Res
     let method = parts.next().unwrap_or("").to_uppercase();
     let path_full = parts.next().unwrap_or("").to_string();
     let path = path_full.split('?').next().unwrap_or("").to_string();
-    let query = path_full.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    let query = path_full
+        .split_once('?')
+        .map(|(_, q)| q.to_string())
+        .unwrap_or_default();
 
     // headers
     let mut content_length: usize = 0;
@@ -109,6 +112,23 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+fn fact_valid_from(body: &Value) -> Result<Option<i64>, (u16, String)> {
+    match body.get("valid_from") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_i64().map(Some).ok_or((
+            400u16,
+            "valid_from must be epoch seconds or a date".to_string(),
+        )),
+        Some(Value::String(d)) => crate::keyed::parse_valid_from(d)
+            .map(Some)
+            .map_err(|e| (400u16, e)),
+        Some(_) => Err((
+            400u16,
+            "valid_from must be epoch seconds or a date".to_string(),
+        )),
+    }
+}
+
 fn route(
     m: &Memrie,
     method: &str,
@@ -117,10 +137,10 @@ fn route(
     body: &Value,
 ) -> Result<Value, (u16, String)> {
     match (method, path) {
-        ("GET", "/") => Ok(json!({ "name": "Memrie", "version": "0.2.0", "status": "online" })),
+        ("GET", "/") => Ok(json!({ "name": "Memrie", "version": "0.3.0", "status": "online" })),
         ("POST", "/context/build") => {
-            let input: BuildInput = serde_json::from_value(body.clone())
-                .map_err(|e| (400u16, e.to_string()))?;
+            let input: BuildInput =
+                serde_json::from_value(body.clone()).map_err(|e| (400u16, e.to_string()))?;
             let packet = m.build_context(&input);
             serde_json::to_value(packet).map_err(|e| (500u16, e.to_string()))
         }
@@ -151,7 +171,10 @@ fn route(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| raw.chars().take(200).collect());
-            let importance = body.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.5);
+            let importance = body
+                .get("importance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5);
             let id = m.episodic.add(raw, &summary, importance);
             Ok(json!({ "ok": true, "id": id }))
         }
@@ -167,7 +190,10 @@ fn route(
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or((400u16, "text is required".to_string()))?;
-            let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("conversation");
+            let source = body
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("conversation");
             let id = m.semantic.add(text, source);
             Ok(json!({ "ok": true, "id": id }))
         }
@@ -178,13 +204,82 @@ fn route(
             };
             Ok(serde_json::to_value(data).unwrap_or(json!([])))
         }
+        ("POST", "/fact/set") => {
+            let (Some(key), Some(value)) = (
+                body.get("key").and_then(|v| v.as_str()),
+                body.get("value").and_then(|v| v.as_str()),
+            ) else {
+                return Err((400u16, "key and value are required".to_string()));
+            };
+            let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let source = body
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("http");
+            let trust = body.get("trust").and_then(|v| v.as_i64()).unwrap_or(0);
+            let version = m
+                .keyed
+                .set(scope, key, value, source, trust, fact_valid_from(body)?);
+            Ok(serde_json::to_value(version).unwrap_or(json!({})))
+        }
+        ("POST", "/fact/get") => {
+            let key = body
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or((400u16, "key is required".to_string()))?;
+            let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(serde_json::to_value(m.keyed.get(scope, key)).unwrap_or(json!({})))
+        }
+        ("GET", "/fact/get") => {
+            let key = query_param(query, "key").ok_or((400u16, "key is required".to_string()))?;
+            let scope = query_param(query, "scope").unwrap_or_default();
+            Ok(serde_json::to_value(m.keyed.get(&scope, &key)).unwrap_or(json!({})))
+        }
+        ("POST", "/fact/delete") => {
+            let key = body
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or((400u16, "key is required".to_string()))?;
+            let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let source = body
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("http");
+            let trust = body.get("trust").and_then(|v| v.as_i64()).unwrap_or(0);
+            let version = m
+                .keyed
+                .delete(scope, key, source, trust, fact_valid_from(body)?);
+            Ok(serde_json::to_value(version).unwrap_or(json!({})))
+        }
+        ("POST", "/fact/history") => {
+            let key = body
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or((400u16, "key is required".to_string()))?;
+            let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(json!({
+                "scope": scope,
+                "key": key,
+                "versions": m.keyed.history(scope, key),
+            }))
+        }
+        ("GET", "/fact/history") => {
+            let key = query_param(query, "key").ok_or((400u16, "key is required".to_string()))?;
+            let scope = query_param(query, "scope").unwrap_or_default();
+            Ok(json!({
+                "scope": scope,
+                "key": key,
+                "versions": m.keyed.history(&scope, &key),
+            }))
+        }
         ("POST", "/cache/lookup") => {
             let q = body
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or((400u16, "query is required".to_string()))?;
             let threshold = body.get("threshold").and_then(|v| v.as_f64());
-            m.cache.lookup(q, threshold)
+            m.cache
+                .lookup(q, threshold)
                 .into_json()
                 .map_err(|e| (500u16, e))
         }

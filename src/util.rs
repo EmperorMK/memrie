@@ -28,7 +28,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Current UTC time as ISO-8601, e.g. 2026-11-18T11:35:00.123Z
 pub fn now_iso() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let secs = now.as_secs() as i64;
     let millis = now.subsec_millis();
     let days = secs.div_euclid(86400);
@@ -74,4 +76,24 @@ pub fn iso_days_ago(days: f64) -> String {
         (sod % 3600) / 60,
         sod % 60
     )
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm,
+/// inverse of civil_from_days).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+/// Current UTC time as epoch seconds.
+pub fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }

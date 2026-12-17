@@ -1,12 +1,13 @@
 # memrie
 
-[![Version](https://img.shields.io/badge/version-0.2.0-blue)](https://github.com/EmperorMK/memrie)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue)](https://github.com/EmperorMK/memrie)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 
-Memory for agent harnesses in one static Rust binary. Working, episodic and
-semantic tiers in local SQLite, with CLI, HTTP and MCP interfaces. No server
-to run, no account, no runtime dependencies beyond libc.
+Memory for agent harnesses in one static Rust binary. Certain answers over
+conflicting keyed facts, with working, episodic and semantic tiers in local
+SQLite. CLI, HTTP and MCP interfaces. No server to run, no account, no
+runtime dependencies beyond libc.
 
 ## Quickstart
 
@@ -17,7 +18,7 @@ Install the prebuilt binary (Linux amd64 and arm64):
 The installer reads `releases/latest`, downloads the build for your
 platform, verifies its sha256 against the release manifest, and installs to
 `~/.local/bin/memrie`. Pin a version with
-`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.2.0`, or pass
+`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.3.0`, or pass
 `--no-modify-path` to leave your shell profile alone. There is no macOS
 build yet.
 
@@ -30,7 +31,7 @@ recall is SQLite FTS5 with porter stemming and BM25 ranking, so
 "preference" matches "prefers":
 
     $ memrie --version
-    0.2.0
+    0.3.0
     $ memrie memory semantic --add "User prefers direct answers"
     {
       "id": "1ddc313c3588ccf9"
@@ -41,14 +42,77 @@ recall is SQLite FTS5 with porter stemming and BM25 ranking, so
         "id": "1ddc313c3588ccf9",
         "text": "User prefers direct answers",
         "source": "cli",
-        "createdAt": "2026-12-16T10:56:57.608Z",
+        "createdAt": "2026-12-17T06:33:45.321Z",
         "recallCount": 2,
         "pinned": 0
       }
     ]
 
+Keyed facts answer with certainty or say so. A dated value and an undated
+conflicting value at equal trust do not determine an answer, so Memrie
+returns both instead of picking a winner by arrival order:
+
+    $ memrie fact set --key user.city --value Lagos --source user --trust 10 --valid-from 2026-01-01
+    $ memrie fact set --key user.city --value Abuja --source user --trust 10
+    $ memrie fact get --key user.city
+    {
+      "scope": "",
+      "key": "user.city",
+      "status": "undetermined",
+      "value": null,
+      "reason": "maximal versions conflict and none dominates the others under trust and valid time, so the stored evidence does not determine a single value",
+      "evidence": [
+        { "value": "Lagos", "tombstone": false, "source": "user", "trust": 10, "valid_from": 1767225600 },
+        { "value": "Abuja", "tombstone": false, "source": "user", "trust": 10, "valid_from": null }
+      ]
+    }
+
+Evidence entries also carry id, scope, key and recorded_at, trimmed here
+for width. A higher-trust dated write settles it:
+
+    $ memrie fact set --key user.city --value Lagos --source user --trust 20 --valid-from 2026-06-01
+    $ memrie fact get --key user.city
+    {
+      "scope": "",
+      "key": "user.city",
+      "status": "determined",
+      "value": "Lagos",
+      "reason": "one maximal version",
+      "evidence": [
+        { "value": "Lagos", "tombstone": false, "source": "user", "trust": 20, "valid_from": 1780272000 }
+      ]
+    }
+
+## Certain answers
+
+Keyed facts are stored as versions of a (scope, key) pair, each with a
+value or a deletion tombstone, a source, a trust level, and an optional
+valid-from date. Versions are ordered by a partial priority: higher trust
+dominates, at equal trust a later valid-from date dominates, and at equal
+trust an undated version is incomparable with a dated one. Arrival order
+never decides anything.
+
+`fact get` takes the maximal versions, the ones no other version
+dominates. If they all agree on one value, the answer is `determined`. If
+they are all tombstones, the answer is `not_stored`. Otherwise the answer
+is `undetermined`, returned with the maximal conflicting versions as
+evidence and a plain reason. The context builder follows the same rule:
+determined keyed facts enter the packet as facts, undetermined keys are
+marked undetermined with their conflicting values, never presented as
+settled.
+
+This design is inspired by CertMem (arXiv 2612.24625), which confines the
+LLM to extraction and query translation and leaves conflict decisions to
+database semantics. Limits, plainly: answers are sound relative to the
+stored versions, not relative to the truth, so extraction quality is the
+caller's job. There are no dependency rules yet, so a fact derived from
+another fact does not update when its source changes. Plain semantic
+facts and FTS recall are unchanged and carry no conflict semantics.
+
 ## What is in it
 
+- **Keyed facts**: versioned (scope, key) facts with certain answers,
+  tombstone deletions, scope isolation, and full version history
 - **Memory tiers**: working (RAM, token-bounded), episodic (SQLite,
   importance eviction, oldest episodes compressed into a summary episode
   when over capacity), semantic (SQLite, deduped facts, pins)
@@ -64,8 +128,8 @@ recall is SQLite FTS5 with porter stemming and BM25 ranking, so
   OpenAI-compatible endpoint
 - **Context builder**: budgeted packing of memory, docs, tools and history
   (4-char token estimate, 3000-token AGENTS.md cap)
-- **CLI**: `extract` / `build` / `cache` / `memory` / `serve` / `mcp`
-- **MCP server**: stdio JSON-RPC 2.0, 7 tools
+- **CLI**: `extract` / `build` / `cache` / `memory` / `fact` / `serve` / `mcp`
+- **MCP server**: stdio JSON-RPC 2.0, 11 tools
 - **HTTP sidecar**: local JSON endpoints on 127.0.0.1
 
 Storage sits behind one trait (`src/store.rs`), so SQLite is the default
@@ -80,6 +144,10 @@ today and an alternative store can slot in without touching the tiers.
     memrie memory semantic --add "User prefers direct answers"
     memrie memory semantic --search "communication style preference"
     memrie memory episodic --search "deploy failure"
+    memrie fact set --key user.city --value Lagos --source user --trust 10 --valid-from 2026-01-01
+    memrie fact get --key user.city
+    memrie fact delete --key user.city --source user --trust 10 --valid-from 2026-06-01
+    memrie fact history --key user.city
     memrie serve --port 3000                        # HTTP sidecar
     memrie mcp                                      # MCP over stdio
 
@@ -92,7 +160,8 @@ today and an alternative store can slot in without touching the tiers.
 
 Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 `memrie_memory_add`, `memrie_memory_recall`, `memrie_episodic_add`,
-`memrie_working_add`.
+`memrie_working_add`, `memrie_fact_set`, `memrie_fact_get`,
+`memrie_fact_delete`, `memrie_fact_history`.
 
 ## Environment
 
@@ -106,6 +175,6 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex. Dedup is by normalized text, so the same fact
   added twice bumps its recall count instead of duplicating.
-- `serve` health reports the binary version (`0.2.0`).
+- `serve` health reports the binary version (`0.3.0`).
 - Rust rewrite of `memrie-cli` 0.2.x, same SQLite schema, existing
   `memrie.db` files open as-is.
