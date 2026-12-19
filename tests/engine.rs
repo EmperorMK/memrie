@@ -88,9 +88,9 @@ fn harvest_parser_labels_and_section() {
 #[test]
 fn key_supersession_and_correction() {
     let e = engine();
-    let report = e.harvest(Some("s1"), "owner", "## Memory Harvest\n- preference: editor = nano\n");
+    let report = e.harvest(Some("s1"), "owner", "## Memory Harvest\n- preference: editor = nano\n", None);
     assert_eq!(report.inserted.len(), 1);
-    let report = e.harvest(Some("s2"), "owner", "## Memory Harvest\n- correction: editor = vim\n");
+    let report = e.harvest(Some("s2"), "owner", "## Memory Harvest\n- correction: editor = vim\n", None);
     assert_eq!(report.superseded.len(), 1, "{report:?}");
     let active = e.active_claims("owner");
     assert_eq!(active.len(), 1);
@@ -135,15 +135,15 @@ fn undetermined_conflict_never_settled() {
 #[test]
 fn resurrection_guard_and_forget() {
     let e = engine();
-    e.harvest(None, "owner", "- rule: always use tabs for indentation\n");
+    e.harvest(None, "owner", "- rule: always use tabs for indentation\n", None);
     let forgotten = e.forget("owner", "always use tabs for indentation");
     assert_eq!(forgotten["count"], 1);
     // Same claim in a later compaction must not resurrect.
-    let report = e.harvest(None, "owner", "- rule: always use tabs for indentation\n");
+    let report = e.harvest(None, "owner", "- rule: always use tabs for indentation\n", None);
     assert_eq!(report.blocked_resurrections, 1, "{report:?}");
     assert!(e.active_claims("owner").is_empty());
     // Explicit correction may revert.
-    let report = e.harvest(None, "owner", "- correction: always use tabs for indentation\n");
+    let report = e.harvest(None, "owner", "- correction: always use tabs for indentation\n", None);
     assert_eq!(report.inserted.len(), 1, "{report:?}");
     // Forget in wrong scope does nothing.
     let forgotten = e.forget("group:42", "always use tabs for indentation");
@@ -154,8 +154,8 @@ fn resurrection_guard_and_forget() {
 #[test]
 fn dedupe_same_claim() {
     let e = engine();
-    let r1 = e.harvest(None, "owner", "- rule: ship on fridays\n");
-    let r2 = e.harvest(None, "owner", "- rule: ship on fridays\n");
+    let r1 = e.harvest(None, "owner", "- rule: ship on fridays\n", None);
+    let r2 = e.harvest(None, "owner", "- rule: ship on fridays\n", None);
     assert_eq!(r1.inserted.len(), 1);
     assert_eq!(r2.deduped, 1);
     assert_eq!(e.active_claims("owner").len(), 1);
@@ -273,4 +273,233 @@ fn protocol_roundtrip() {
     let unknown = handle_line(&e, r#"{"id":5,"method":"nope"}"#);
     assert_eq!(unknown["ok"], false);
     assert_eq!(unknown["id"], 5);
+}
+
+// ── Item 3: migration supersession + author attribution ─────────────
+
+fn import_line(id: &str, kind: &str, key: Option<&str>, text: &str, scope: &str, status: &str, trust: i64, recorded_at: i64) -> String {
+    serde_json::json!({
+        "id": id, "kind": kind, "key": key, "text": text, "scope": scope,
+        "source": "migration", "status": status, "trust": trust,
+        "recorded_at": recorded_at, "confidence": 0.9,
+    })
+    .to_string()
+}
+
+fn active_ids(e: &Engine, scope: &str) -> Vec<String> {
+    let mut ids: Vec<String> = e.active_claims(scope).into_iter().map(|c| c.id).collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn import_retired_claims_never_active_any_order_and_idempotent() {
+    // Old superseded version, newer active version, a forgotten
+    // claim, and an equal-trust undated conflict pair. The settled
+    // set must be identical whichever order the lines arrive in,
+    // and re-importing the same file must converge, not resurrect.
+    let lines = vec![
+        import_line("clm_old", "preference", Some("editor"), "editor = nano", "owner", "superseded", 4, 1_000),
+        import_line("clm_new", "preference", Some("editor"), "editor = vim", "owner", "active", 4, 2_000),
+        import_line("clm_gone", "fact", None, "the forgotten launch code word", "owner", "forgotten", 4, 1_500),
+        import_line("clm_a", "preference", Some("theme"), "theme = dark", "owner", "active", 4, 1_000),
+        import_line("clm_b", "preference", Some("theme"), "theme = light", "owner", "active", 4, 2_000),
+    ];
+    let mut orders = vec![lines.clone(), lines.clone()];
+    orders[1].reverse();
+    orders.push(vec![lines[1].clone(), lines[4].clone(), lines[0].clone(), lines[2].clone(), lines[3].clone()]);
+    for order in orders {
+        let e = engine();
+        let content = order.join("\n");
+        e.import_claims_jsonl(&content, "owner");
+        // Idempotent re-migration, twice.
+        e.import_claims_jsonl(&content, "owner");
+        e.import_claims_jsonl(&content, "owner");
+        assert_eq!(active_ids(&e, "owner"), vec!["clm_a", "clm_b", "clm_new"]);
+        let active = e.active_claims("owner");
+        // Undetermined preserved: equal trust, undated, both ride.
+        let theme: Vec<_> = active.iter().filter(|c| c.key.as_deref() == Some("theme")).collect();
+        assert_eq!(theme.len(), 2);
+        assert!(theme.iter().all(|c| c.status == "undetermined"), "{theme:?}");
+        // Forgotten never surfaces, even in archive recall.
+        let recall = e.recall("forgotten launch code", "owner", "standard");
+        assert!(!recall.to_string().contains("clm_gone"), "{recall}");
+        // Superseded is archive-only, marked.
+        let recall = e.recall("editor nano", "owner", "standard");
+        assert!(recall.to_string().contains("superseded"), "{recall}");
+        let matched = e.match_query("editor nano vim", "owner", "standard", &[]);
+        assert!(!matched["text"].as_str().unwrap().contains("nano"), "{matched}");
+    }
+}
+
+#[test]
+fn import_explicit_supersedes_link_any_order() {
+    // The newer claim names the one it replaces; the replaced claim
+    // still says "active" in the export (inconsistent store). The
+    // link retires it in either order.
+    let old = import_line("clm_old", "fact", None, "the deploy host is alpha", "owner", "active", 4, 1_000);
+    let mut new: serde_json::Value =
+        serde_json::from_str(&import_line("clm_new", "fact", None, "the deploy host is beta", "owner", "active", 4, 2_000)).unwrap();
+    new["supersedes"] = serde_json::json!("clm_old");
+    for order in [vec![old.clone(), new.to_string()], vec![new.to_string(), old.clone()]] {
+        let e = engine();
+        e.import_claims_jsonl(&order.join("\n"), "owner");
+        e.import_claims_jsonl(&order.join("\n"), "owner");
+        assert_eq!(active_ids(&e, "owner"), vec!["clm_new"]);
+    }
+}
+
+#[test]
+fn correction_recency_decides_not_import_order() {
+    // Newer correction retires the older same-key claim in either
+    // order; an older correction imported after the newer fact
+    // retires nothing.
+    let fact = import_line("clm_fact", "preference", Some("editor"), "editor = nano", "owner", "active", 4, 1_000);
+    let correction = import_line("clm_corr", "correction", Some("editor"), "editor = vim", "owner", "active", 4, 2_000);
+    for order in [vec![fact.clone(), correction.clone()], vec![correction.clone(), fact.clone()]] {
+        let e = engine();
+        e.import_claims_jsonl(&order.join("\n"), "owner");
+        assert_eq!(active_ids(&e, "owner"), vec!["clm_corr"]);
+    }
+    // Stale correction (recorded before the live fact), still marked
+    // active in the export: it must not retire the live fact, and
+    // the pair reads undetermined rather than settled either way.
+    let stale = import_line("clm_stale", "correction", Some("editor"), "editor = emacs", "owner", "active", 4, 500);
+    let live = import_line("clm_live", "preference", Some("editor"), "editor = vim", "owner", "active", 4, 2_000);
+    for order in [vec![live.clone(), stale.clone()], vec![stale.clone(), live.clone()]] {
+        let e = engine();
+        e.import_claims_jsonl(&order.join("\n"), "owner");
+        assert_eq!(active_ids(&e, "owner"), vec!["clm_live", "clm_stale"]);
+        assert!(e.active_claims("owner").iter().all(|c| c.status == "undetermined"));
+    }
+    // A retired correction re-imported over a live fact stays retired
+    // and retires nothing, even though correction kind normally
+    // reverts the resurrection guard on the harvest path.
+    let e = engine();
+    e.import_claims_jsonl(&live, "owner");
+    let retired_corr = import_line("clm_rc", "correction", Some("editor"), "editor = vim", "owner", "superseded", 4, 3_000);
+    e.import_claims_jsonl(&retired_corr, "owner");
+    e.import_claims_jsonl(&retired_corr, "owner");
+    assert_eq!(active_ids(&e, "owner"), vec!["clm_live"]);
+}
+
+#[test]
+fn forgotten_reimport_re_retires_and_never_downgrades() {
+    let e = engine();
+    let active = import_line("clm_x", "fact", None, "the staging password rotates weekly", "owner", "active", 4, 1_000);
+    e.import_claims_jsonl(&active, "owner");
+    assert_eq!(active_ids(&e, "owner"), vec!["clm_x"]);
+    // Explicit forgotten on re-migration retires the live row.
+    let forgotten = import_line("clm_x", "fact", None, "the staging password rotates weekly", "owner", "forgotten", 4, 1_000);
+    e.import_claims_jsonl(&forgotten, "owner");
+    assert!(active_ids(&e, "owner").is_empty());
+    // A later superseded or active copy cannot downgrade or revive it.
+    let superseded = import_line("clm_x", "fact", None, "the staging password rotates weekly", "owner", "superseded", 4, 1_000);
+    e.import_claims_jsonl(&superseded, "owner");
+    e.import_claims_jsonl(&active, "owner");
+    assert!(active_ids(&e, "owner").is_empty());
+    let recall = e.recall("staging password rotates", "owner", "standard");
+    assert!(!recall.to_string().contains("clm_x"), "{recall}");
+    // Superseded first, then forgotten: forgotten wins.
+    let e2 = engine();
+    e2.import_claims_jsonl(&superseded, "owner");
+    e2.import_claims_jsonl(&forgotten, "owner");
+    let recall = e2.recall("staging password rotates", "owner", "standard");
+    assert!(!recall.to_string().contains("clm_x"), "{recall}");
+}
+
+#[test]
+fn author_attribution_never_widens_scope() {
+    let e = engine();
+    // Group claim with a known speaker stays in its group scope:
+    // attribution never promotes it to owner or shared.
+    let mut group: serde_json::Value = serde_json::from_str(&import_line(
+        "clm_grp", "fact", None, "the group standup moves to friday", "telegram-group:42", "active", 4, 1_000,
+    ))
+    .unwrap();
+    group["author_id"] = serde_json::json!("tg:777");
+    e.import_claims_jsonl(&group.to_string(), "owner");
+    assert!(active_ids(&e, "owner").is_empty());
+    assert!(active_ids(&e, "shared").is_empty());
+    let group_active = e.active_claims("telegram-group:42");
+    assert_eq!(group_active.len(), 1);
+    assert_eq!(group_active[0].author_id.as_deref(), Some("tg:777"));
+    // Harvest with an author stamps it; scope still bounds reads.
+    e.harvest(None, "telegram-group:42", "- rule: group members pin the agenda\n", Some("tg:888"));
+    assert!(e.active_claims("owner").iter().all(|c| c.author_id.as_deref() != Some("tg:888")));
+    let recall = e.recall("pin the agenda", "telegram-group:42", "standard");
+    assert!(recall.to_string().contains("tg:888"), "{recall}");
+    // Shared stays shared-bounded: visible everywhere by scope, and
+    // its author does not pull it into owner scope as an owner claim.
+    let mut shared: serde_json::Value = serde_json::from_str(&import_line(
+        "clm_sh", "fact", None, "the public roadmap ships in june", "shared", "active", 4, 1_000,
+    ))
+    .unwrap();
+    shared["author_id"] = serde_json::json!("owner");
+    e.import_claims_jsonl(&shared.to_string(), "owner");
+    let owner_active = e.active_claims("owner");
+    let sh = owner_active.iter().find(|c| c.id == "clm_sh").unwrap();
+    assert_eq!(sh.scope, "shared");
+    // Re-import backfills a missing author, never overwrites one.
+    let e2 = engine();
+    let bare = import_line("clm_y", "fact", None, "the owner prefers direct answers", "owner", "active", 4, 1_000);
+    e2.import_claims_jsonl(&bare, "owner");
+    let mut stamped: serde_json::Value = serde_json::from_str(&bare).unwrap();
+    stamped["author_id"] = serde_json::json!("owner");
+    e2.import_claims_jsonl(&stamped.to_string(), "owner");
+    assert_eq!(e2.active_claims("owner")[0].author_id.as_deref(), Some("owner"));
+}
+
+#[test]
+fn protocol_claim_status_and_author_roundtrip() {
+    let e = engine();
+    let retired = handle_line(
+        &e,
+        &serde_json::json!({"id":1,"method":"claim","params":{
+            "id":"clm_p1","kind":"correction","key":"editor","text":"editor = nano",
+            "scope":"owner","status":"superseded","trust":4,"recorded_at":1000,
+            "author_id":"owner"}})
+        .to_string(),
+    );
+    assert_eq!(retired["ok"], true, "{retired}");
+    assert_eq!(retired["result"]["claim"]["status"], "superseded");
+    assert_eq!(retired["result"]["claim"]["author_id"], "owner");
+    assert!(e.active_claims("owner").is_empty());
+    // Unknown status is an error, never a silent active insert.
+    let bad = handle_line(
+        &e,
+        &serde_json::json!({"id":2,"method":"claim","params":{
+            "id":"clm_p2","kind":"fact","text":"some fact here","scope":"owner","status":"undetermined"}})
+        .to_string(),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(e.active_claims("owner").is_empty());
+}
+
+#[test]
+fn harvest_parses_ceraa_keyed_correction_shape() {
+    // The exact bullet shape Ceraa's harvest template teaches and
+    // DualHarvest mirrors: key bracket before the colon.
+    let lines = parse_harvest(
+        "## Memory Harvest\n- correction [key: ui.accent]: The accent colour is purple, not blue.\n- preference: [key: editor] editor = vim\n",
+    );
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0].kind, "correction");
+    assert_eq!(lines[0].key.as_deref(), Some("ui.accent"));
+    assert!(lines[0].text.contains("purple"), "{lines:?}");
+    assert_eq!(lines[1].key.as_deref(), Some("editor"));
+    // And it retires the older same-key claim end to end.
+    let e = engine();
+    e.harvest(None, "owner", "## Memory Harvest\n- preference [key: ui.accent]: The accent colour is blue.\n", Some("owner"));
+    let report = e.harvest(
+        None,
+        "owner",
+        "## Memory Harvest\n- correction [key: ui.accent]: The accent colour is purple, not blue.\n",
+        Some("owner"),
+    );
+    assert_eq!(report.superseded.len(), 1, "{report:?}");
+    let active = e.active_claims("owner");
+    assert_eq!(active.len(), 1);
+    assert!(active[0].text.contains("purple"));
+    assert_eq!(active[0].author_id.as_deref(), Some("owner"));
 }

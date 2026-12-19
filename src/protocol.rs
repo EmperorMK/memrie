@@ -52,7 +52,8 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
                 return Err("harvest: summary is required".into());
             }
             let session = p.get("session").and_then(|v| v.as_str());
-            Ok(serde_json::to_value(engine.harvest(session, scope_of(p), summary)).unwrap_or(json!({})))
+            let author_id = p.get("author_id").and_then(|v| v.as_str());
+            Ok(serde_json::to_value(engine.harvest(session, scope_of(p), summary, author_id)).unwrap_or(json!({})))
         }
         "claim" => {
             let input = ClaimInput {
@@ -73,6 +74,16 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
                 valid_from: p.get("valid_from").and_then(|v| v.as_i64()),
                 recorded_at: p.get("recorded_at").and_then(|v| v.as_i64()),
                 id: p.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()),
+                // Migration import: status lands with the insert so a
+                // superseded/forgotten claim never becomes active,
+                // in any import order and on re-migration.
+                status: match p.get("status").and_then(|v| v.as_str()) {
+                    None | Some("") | Some("active") => None,
+                    Some(st @ ("superseded" | "forgotten")) => Some(st.to_string()),
+                    Some(other) => return Err(format!("claim: unknown status {other}")),
+                },
+                supersedes: p.get("supersedes").and_then(|v| v.as_str()).map(|x| x.to_string()),
+                author_id: p.get("author_id").and_then(|v| v.as_str()).map(|x| x.to_string()),
             };
             let (claim, outcome) = engine.insert_claim(&input)?;
             Ok(json!({
@@ -81,6 +92,7 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
                     crate::engine::InsertOutcome::Inserted(sup) => json!({"inserted": true, "superseded": sup}),
                     crate::engine::InsertOutcome::Deduped => json!({"deduped": true}),
                     crate::engine::InsertOutcome::BlockedResurrection => json!({"blocked_resurrection": true}),
+                    crate::engine::InsertOutcome::Retired => json!({"retired": true}),
                 },
             }))
         }

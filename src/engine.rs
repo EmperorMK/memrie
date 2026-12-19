@@ -28,7 +28,9 @@ use serde_json::{json, Value};
 
 use crate::embedder::{text_chunks, Embedder, TernlightEmbedder};
 use crate::matcher;
-use crate::mem::hybrid::SEMANTIC_THRESHOLD;
+use crate::mem::hybrid::{
+    self, MATCH_SEMANTIC_THRESHOLD, SEMANTIC_ONLY_CAP_SMALL, SEMANTIC_THRESHOLD, STRONG_COSINE,
+};
 use crate::store::quantize_i8;
 use crate::tokens::estimate_tokens;
 use crate::util::fnv64;
@@ -117,6 +119,12 @@ pub struct Claim {
     pub valid_from: Option<i64>,
     pub recorded_at: i64,
     pub usage: i64,
+    /// Who stated the claim, when the writer knows (a speaker id, or
+    /// "owner" for owner-scope sessions). Attribution only: it never
+    /// widens scope visibility, and a group claim keeps its group
+    /// scope whoever authored it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,6 +140,16 @@ pub struct ClaimInput {
     pub valid_from: Option<i64>,
     pub recorded_at: Option<i64>,
     pub id: Option<String>,
+    /// Import status: "superseded" or "forgotten" inserts the claim
+    /// already retired, never active-then-retired, so a migrated
+    /// retired claim cannot retire live claims on its way in or
+    /// resurrect on re-import. Anything else inserts active.
+    /// "undetermined" is computed at read time and never stored.
+    pub status: Option<String>,
+    /// Explicit supersession link: this claim replaces the named
+    /// claim in the same scope, whatever the key/trust rules say.
+    pub supersedes: Option<String>,
+    pub author_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -166,7 +184,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
     }
 }
 
-const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, recorded_at, usage";
+const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, recorded_at, usage, author_id";
 
 fn row_claim(r: &rusqlite::Row) -> rusqlite::Result<Claim> {
     Ok(Claim {
@@ -185,6 +203,7 @@ fn row_claim(r: &rusqlite::Row) -> rusqlite::Result<Claim> {
         valid_from: r.get(12)?,
         recorded_at: r.get(13)?,
         usage: r.get(14)?,
+        author_id: r.get(15)?,
     })
 }
 
@@ -218,7 +237,8 @@ impl Engine {
                 superseded_by TEXT,
                 valid_from INTEGER,
                 recorded_at INTEGER NOT NULL,
-                usage INTEGER NOT NULL DEFAULT 0
+                usage INTEGER NOT NULL DEFAULT 0,
+                author_id TEXT
             );
             CREATE INDEX IF NOT EXISTS claims_scope_status ON claims(scope, status, recorded_at);
             CREATE INDEX IF NOT EXISTS claims_scope_key ON claims(scope, key, status);
@@ -280,6 +300,7 @@ impl Engine {
         // store-written episode tables gain scope/session/usage columns
         // (legacy episodes default to owner scope, never shared).
         ensure_column(&conn, "claims", "opened", "opened INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "claims", "author_id", "author_id TEXT");
         ensure_column(&conn, "notes", "usage", "usage INTEGER NOT NULL DEFAULT 0");
         ensure_column(&conn, "notes", "opened", "opened INTEGER NOT NULL DEFAULT 0");
         ensure_column(&conn, "episodes", "scope", "scope TEXT NOT NULL DEFAULT 'owner'");
@@ -360,25 +381,81 @@ impl Engine {
         if text.is_empty() {
             return Err("claim text is empty".to_string());
         }
+        // Retired imports land retired. The status is part of the
+        // insert, not a follow-up update: an active-then-retired
+        // import could supersede live claims before its own
+        // retirement landed, and the outcome depended on import
+        // order. Undetermined is computed, never stored.
+        let want_status = match input.status.as_deref() {
+            Some("superseded") => "superseded",
+            Some("forgotten") => "forgotten",
+            _ => "active",
+        };
+        let author_id = input
+            .author_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
         let norm_hash = fnv64(&format!("{}|{}|{}", kind, input.key.clone().unwrap_or_default(), normalize_text(&text)));
         let recorded_at = input.recorded_at.unwrap_or_else(now_ms);
-        let id = input.id.clone().unwrap_or_else(|| {
+        let explicit_id = input.id.clone().filter(|i| !i.trim().is_empty());
+        let id = explicit_id.clone().unwrap_or_else(|| {
             fnv64(&format!("claim|{scope}|{norm_hash}|{recorded_at}|{}", input.source))
         });
+
+        // Idempotent re-import by explicit id (migration re-runs,
+        // export/import roundtrips). The existing row is converged,
+        // never replaced: INSERT OR REPLACE would reset a retired
+        // claim to active and wipe its supersession links. A claim
+        // id already living in another scope is a collision, not a
+        // move: refuse rather than promote it across scopes.
+        if explicit_id.is_some() {
+            if let Some(existing) = self.claims_where("WHERE id=?1", params![id]).into_iter().next() {
+                if existing.scope != scope {
+                    return Err(format!("claim {id} already exists in another scope"));
+                }
+                return Ok(self.converge_existing(existing, want_status, author_id, input));
+            }
+        }
 
         // Resurrection guard + dedupe, same scope only. A forgotten or
         // superseded claim reappearing in a later compaction summary
         // must not come back; an explicit correction may revert.
-        let prior = self.claims_where(
-            "WHERE scope=?1 AND id IN (SELECT id FROM claims WHERE scope=?1 AND norm_hash=?2)",
-            params![scope, norm_hash],
-        );
-        for p in &prior {
-            if p.status == "active" {
-                return Ok((p.clone(), InsertOutcome::Deduped));
+        // Retired imports skip the guard: recording an already-retired
+        // copy beside a live same-text claim retires nothing.
+        if want_status == "active" {
+            let prior = self.claims_where(
+                "WHERE scope=?1 AND id IN (SELECT id FROM claims WHERE scope=?1 AND norm_hash=?2)",
+                params![scope, norm_hash],
+            );
+            for p in &prior {
+                if p.id == id {
+                    continue;
+                }
+                if p.status == "active" {
+                    return Ok((p.clone(), InsertOutcome::Deduped));
+                }
+                if (p.status == "forgotten" || p.status == "superseded") && kind != "correction" {
+                    return Ok((p.clone(), InsertOutcome::BlockedResurrection));
+                }
             }
-            if (p.status == "forgotten" || p.status == "superseded") && kind != "correction" {
-                return Ok((p.clone(), InsertOutcome::BlockedResurrection));
+        }
+
+        // An explicit supersession link that arrived before this
+        // claim still retires it: import order must not resurrect a
+        // claim a live claim already replaced. The link is matched
+        // as a whole id inside the comma-joined supersedes list.
+        let mut status = want_status.to_string();
+        let mut superseded_by: Option<String> = None;
+        if status == "active" {
+            let linkers = self.claims_where(
+                "WHERE scope=?1 AND status='active' AND supersedes IS NOT NULL AND (',' || supersedes || ',') LIKE ('%,' || ?2 || ',%')",
+                params![scope, id],
+            );
+            if let Some(linker) = linkers.into_iter().next() {
+                status = "superseded".to_string();
+                superseded_by = Some(linker.id);
             }
         }
 
@@ -392,67 +469,233 @@ impl Engine {
             session: input.session.clone(),
             confidence: input.confidence.clamp(0.0, 1.0),
             trust: input.trust,
-            status: "active".to_string(),
-            supersedes: None,
-            superseded_by: None,
+            status: status.clone(),
+            supersedes: input.supersedes.clone().filter(|x| !x.trim().is_empty() && x != &id),
+            superseded_by,
             valid_from: input.valid_from,
             recorded_at,
             usage: 0,
+            author_id,
         };
         {
             let c = self.conn.lock().unwrap();
             c.execute(
-                "INSERT OR REPLACE INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,recorded_at,usage)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,'active',NULL,NULL,?,?,0)",
-                params![claim.id, claim.kind, claim.key, claim.text, norm_hash, claim.scope, claim.source, claim.session, claim.confidence, claim.trust, claim.valid_from, claim.recorded_at],
+                "INSERT INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,recorded_at,usage,author_id)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
+                params![claim.id, claim.kind, claim.key, claim.text, norm_hash, claim.scope, claim.source, claim.session, claim.confidence, claim.trust, claim.status, claim.supersedes, claim.superseded_by, claim.valid_from, claim.recorded_at, claim.author_id],
             )
             .map_err(|e| format!("insert claim: {e}"))?;
+            // Forgotten claims stay out of every index; superseded
+            // claims stay in FTS for archive recall (match filters
+            // status='active' in SQL).
             let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![claim.id]);
-            let _ = c.execute("INSERT INTO claims_fts(id,text) VALUES(?1,?2)", params![claim.id, claim.text]);
+            if claim.status != "forgotten" {
+                let _ = c.execute("INSERT INTO claims_fts(id,text) VALUES(?1,?2)", params![claim.id, claim.text]);
+            }
+        }
+        if claim.status != "forgotten" {
+            self.index_doc("claim", &claim.id, &[claim.text.clone()]);
         }
 
-        // Key supersession: a dominating claim (or explicit correction)
-        // supersedes dominated same-key claims in the same scope.
-        // Incomparable conflicts stay active and read as undetermined.
         let mut superseded = Vec::new();
-        if let Some(key) = &claim.key {
-            let others = self.claims_where(
-                "WHERE scope=?1 AND key=?2 AND status='active' AND id<>?3",
-                params![scope, key, claim.id],
-            );
-            for other in others {
-                if normalize_text(&other.text) == normalize_text(&claim.text) {
-                    continue;
-                }
-                let wins = kind == "correction" && other.trust <= claim.trust
-                    || dominates(&claim, &other);
-                if wins {
-                    self.mark_superseded(&other.id, &claim.id);
-                    superseded.push(other.id);
+        if claim.status == "active" {
+            // Explicit link first: the named claim retires whatever
+            // the key rules say, same scope only.
+            if let Some(old_id) = &claim.supersedes {
+                if let Some(old) = self
+                    .claims_where("WHERE id=?1 AND scope=?2 AND status='active'", params![old_id, scope])
+                    .into_iter()
+                    .next()
+                {
+                    self.mark_superseded(&old.id, &claim.id);
+                    superseded.push(old.id);
                 }
             }
-            if !superseded.is_empty() {
-                let c = self.conn.lock().unwrap();
-                let _ = c.execute(
-                    "UPDATE claims SET supersedes=?1 WHERE id=?2",
-                    params![superseded.join(","), claim.id],
-                );
+            // Key supersession reconciles the whole (scope, key)
+            // group, not just "new claim retires others": an older
+            // version imported after a newer correction retires
+            // itself, so the settled set is the same in any import
+            // order. Incomparable conflicts stay active and read as
+            // undetermined.
+            if let Some(key) = &claim.key {
+                superseded.extend(self.reconcile_key_group(&scope, key));
             }
         }
-        self.index_doc("claim", &claim.id, &[claim.text.clone()]);
-        let mut out = claim;
-        out.supersedes = if superseded.is_empty() { None } else { Some(superseded.join(",")) };
+        // Re-read: reconciliation may have retired this claim itself.
+        let out = self
+            .claims_where("WHERE id=?1", params![claim.id])
+            .into_iter()
+            .next()
+            .unwrap_or(claim);
         Ok((out, InsertOutcome::Inserted(superseded)))
     }
 
+    /// Converge an explicit-id re-import onto the existing row.
+    /// Retired status is sticky and forgotten beats superseded: a
+    /// re-migration carrying "forgotten" re-retires a row the engine
+    /// had only superseded, and an active re-import never resurrects
+    /// a retired row, correction kind or not (the correction-revert
+    /// path is the id-less harvest guard, not migration). Missing
+    /// attribution and valid_from backfill; nothing else rewrites.
+    fn converge_existing(
+        &self,
+        existing: Claim,
+        want_status: &str,
+        author_id: Option<String>,
+        input: &ClaimInput,
+    ) -> (Claim, InsertOutcome) {
+        let mut out = existing;
+        if author_id.is_some() && out.author_id.is_none() {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE claims SET author_id=?1 WHERE id=?2",
+                params![author_id, out.id],
+            );
+            out.author_id = author_id;
+        }
+        // Backfill ordering metadata an earlier migration did not
+        // send (trust 0, no supersedes link), so re-migrating an
+        // old database converges it instead of freezing the gap.
+        if input.trust != 0 && out.trust == 0 {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE claims SET trust=?1 WHERE id=?2",
+                params![input.trust, out.id],
+            );
+            out.trust = input.trust;
+        }
+        if out.supersedes.is_none() {
+            if let Some(link) = input.supersedes.clone().filter(|x| !x.trim().is_empty() && x != &out.id) {
+                let c = self.conn.lock().unwrap();
+                let _ = c.execute(
+                    "UPDATE claims SET supersedes=?1 WHERE id=?2",
+                    params![link, out.id],
+                );
+                out.supersedes = Some(link);
+            }
+        }
+        if input.valid_from.is_some() && out.valid_from.is_none() {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE claims SET valid_from=?1 WHERE id=?2",
+                params![input.valid_from, out.id],
+            );
+            out.valid_from = input.valid_from;
+        }
+        if want_status != "active" && out.status != want_status {
+            // Forgotten is terminal; superseded never downgrades it.
+            if !(out.status == "forgotten" && want_status == "superseded") {
+                self.retire_claim(&out.id, want_status, out.superseded_by.as_deref());
+                out.status = want_status.to_string();
+                return (out, InsertOutcome::Retired);
+            }
+            return (out, InsertOutcome::Deduped);
+        }
+        if want_status == "active" && out.status != "active" {
+            return (out, InsertOutcome::BlockedResurrection);
+        }
+        // Active re-import of an active keyed claim still reconciles
+        // its group: a re-migration that backfilled trust or
+        // valid_from converges the settled set instead of leaving
+        // the first import's order baked in.
+        if out.status == "active" {
+            if let Some(old_id) = out.supersedes.clone() {
+                if let Some(old) = self
+                    .claims_where(
+                        "WHERE id=?1 AND scope=?2 AND status='active'",
+                        params![old_id, out.scope],
+                    )
+                    .into_iter()
+                    .next()
+                {
+                    self.mark_superseded(&old.id, &out.id);
+                }
+            }
+            if let Some(key) = out.key.clone() {
+                let scope = out.scope.clone();
+                self.reconcile_key_group(&scope, &key);
+                if let Some(fresh) = self.claims_where("WHERE id=?1", params![out.id]).into_iter().next() {
+                    out = fresh;
+                }
+            }
+        }
+        (out, InsertOutcome::Deduped)
+    }
+
+    /// Retire every active claim in one (scope, key) group that
+    /// another active claim in the group wins over. Returns the ids
+    /// retired by this pass. Pairwise over the whole group is what
+    /// makes the outcome import-order independent: the winner set
+    /// is a function of the claims, not of arrival.
+    fn reconcile_key_group(&self, scope: &str, key: &str) -> Vec<String> {
+        let group = self.claims_where(
+            "WHERE scope=?1 AND key=?2 AND status='active' ORDER BY recorded_at ASC, id ASC",
+            params![scope, key],
+        );
+        let mut retired: Vec<String> = Vec::new();
+        for loser in &group {
+            if retired.contains(&loser.id) {
+                continue;
+            }
+            // Deterministic winner pick when several claims win over
+            // the loser: highest trust, then latest effective date,
+            // then id, so superseded_by is stable across orders too.
+            let winner = group
+                .iter()
+                .filter(|w| w.id != loser.id && !retired.contains(&w.id) && claim_wins(w, loser))
+                .max_by(|a, b| {
+                    a.trust
+                        .cmp(&b.trust)
+                        .then(effective_date(a).cmp(&effective_date(b)))
+                        .then(a.id.cmp(&b.id))
+                });
+            if let Some(winner) = winner {
+                let winner_id = winner.id.clone();
+                self.mark_superseded(&loser.id, &winner_id);
+                // Record the link on the winner, merging with any
+                // explicit supersedes it already carries.
+                let mut links: Vec<String> = winner
+                    .supersedes
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !links.contains(&loser.id) {
+                    links.push(loser.id.clone());
+                    links.sort();
+                    let c = self.conn.lock().unwrap();
+                    let _ = c.execute(
+                        "UPDATE claims SET supersedes=?1 WHERE id=?2",
+                        params![links.join(","), winner_id],
+                    );
+                }
+                retired.push(loser.id.clone());
+            }
+        }
+        retired
+    }
+
     fn mark_superseded(&self, id: &str, by: &str) {
+        self.retire_claim(id, "superseded", Some(by));
+    }
+
+    fn retire_claim(&self, id: &str, status: &str, by: Option<&str>) {
         let c = self.conn.lock().unwrap();
         let _ = c.execute(
-            "UPDATE claims SET status='superseded', superseded_by=?1 WHERE id=?2",
-            params![by, id],
+            "UPDATE claims SET status=?1, superseded_by=COALESCE(?2, superseded_by) WHERE id=?3",
+            params![status, by, id],
         );
-        // Superseded rows stay in FTS for archive recall; match filters
-        // status='active' in SQL, forgotten rows are removed.
+        if status == "forgotten" {
+            let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+            let _ = c.execute(
+                "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
+                params![id],
+            );
+        }
+        // Superseded rows stay in FTS for archive recall; match
+        // filters status='active' in SQL.
     }
 
     pub fn active_claims(&self, scope: &str) -> Vec<Claim> {
@@ -515,6 +758,46 @@ pub enum InsertOutcome {
     Inserted(Vec<String>),
     Deduped,
     BlockedResurrection,
+    /// An explicit-id re-import retired the existing row.
+    Retired,
+}
+
+/// The date a claim speaks from for correction recency: its
+/// valid_from when dated, else when it was recorded. Dominance
+/// (below) stays stricter: undated claims are incomparable there,
+/// which is what keeps equal-trust conflicts undetermined.
+fn effective_date(c: &Claim) -> i64 {
+    c.valid_from.unwrap_or(c.recorded_at)
+}
+
+/// Whether active claim `a` retires active same-key same-scope
+/// claim `b`. A dominating claim wins (higher trust, or equal trust
+/// with a later valid_from). An explicit correction also wins over
+/// a non-correction it is not older than, whatever the trust gap:
+/// the session author marked it as replacing the earlier fact, the
+/// same rule the Ceraa harvest applies through its supersedes
+/// link. An older correction wins over nothing, so importing a
+/// stale correction after the fact that replaced it cannot retire
+/// the live claim. Equal-trust undated non-corrections win over
+/// nothing and stay undetermined.
+pub fn claim_wins(a: &Claim, b: &Claim) -> bool {
+    if normalize_text(&a.text) == normalize_text(&b.text) {
+        return false;
+    }
+    // Correction recency is decided before dominance, so a newer
+    // correction and the higher-trust claim it replaces cannot win
+    // over each other and leave the outcome to processing order.
+    match (a.kind == "correction", b.kind == "correction") {
+        (true, true) => {
+            if effective_date(a) != effective_date(b) {
+                return effective_date(a) > effective_date(b);
+            }
+            a.trust > b.trust
+        }
+        (true, false) => effective_date(a) >= effective_date(b),
+        (false, true) => effective_date(a) > effective_date(b) && dominates(a, b),
+        (false, false) => dominates(a, b),
+    }
 }
 
 pub fn dominates(a: &Claim, b: &Claim) -> bool {
@@ -542,7 +825,9 @@ pub struct HarvestLine {
 /// Labels: rule/correction/decision/preference/fact/constraint, as
 /// "- rule: text", "**rule:** text", "[rule] text", "rule - text".
 /// Key forms: "preference: editor = vim", "rule: (key: deploy) text",
-/// "decision: key=storage use faze".
+/// "decision: key=storage use faze", and the Ceraa harvest shape
+/// "correction [key: ui.accent]: text" (key before or after the
+/// colon), which is what DualHarvest actually sends.
 pub fn parse_harvest(summary: &str) -> Vec<HarvestLine> {
     let mut in_section = false;
     let mut saw_heading = false;
@@ -583,6 +868,11 @@ fn parse_harvest_line(line: &str) -> Option<HarvestLine> {
         }
     }
     let s_clean = s.replace("**", "");
+    // Ceraa key bracket, either side of the label colon:
+    // "correction [key: ui.accent]: text" or
+    // "correction: [key: ui.accent] text". Lift it out before label
+    // matching or the keyed correction never parses as one.
+    let (bracket_key, s_clean) = extract_bracket_key(&s_clean);
     let lower = s_clean.to_lowercase();
     for kind in CLAIM_KINDS {
         for sep in [":", "]", " -", " —"] {
@@ -597,11 +887,42 @@ fn parse_harvest_line(line: &str) -> Option<HarvestLine> {
                     return None;
                 }
                 let (key, text) = extract_key(text);
-                return Some(HarvestLine { kind: kind.to_string(), key, text });
+                return Some(HarvestLine {
+                    kind: kind.to_string(),
+                    key: bracket_key.or(key),
+                    text,
+                });
             }
         }
     }
     None
+}
+
+fn extract_bracket_key(s: &str) -> (Option<String>, String) {
+    let lower = s.to_lowercase();
+    if let Some(start) = lower.find("[key:") {
+        if let Some(close) = s[start..].find(']') {
+            // Match Ceraa NormalizeClaimKey (whitespace to dots)
+            // so a harvested key and its migrated twin are one key.
+            let key = s[start + 5..start + close]
+                .trim()
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(".");
+            let cleaned = format!("{} {}", &s[..start], &s[start + close + 1..]);
+            let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            // The colon that followed the bracket ("[key: x]: text"
+            // after the label) is now a second colon; collapse
+            // "label : text" and "label: : text" shapes.
+            let cleaned = cleaned.replace(" : ", ": ").replace(": : ", ": ");
+            if !key.is_empty() {
+                return (Some(key), cleaned);
+            }
+            return (None, cleaned);
+        }
+    }
+    (None, s.to_string())
 }
 
 fn extract_key(text: &str) -> (Option<String>, String) {
@@ -631,7 +952,13 @@ fn extract_key(text: &str) -> (Option<String>, String) {
 }
 
 impl Engine {
-    pub fn harvest(&self, session: Option<&str>, scope: &str, summary: &str) -> HarvestReport {
+    pub fn harvest(
+        &self,
+        session: Option<&str>,
+        scope: &str,
+        summary: &str,
+        author_id: Option<&str>,
+    ) -> HarvestReport {
         let lines = parse_harvest(summary);
         let mut report = HarvestReport { parsed: lines.len(), ..Default::default() };
         for line in lines {
@@ -643,7 +970,12 @@ impl Engine {
                 source: "compaction-harvest".to_string(),
                 session: session.map(|s| s.to_string()),
                 confidence: 0.8,
-                trust: 1,
+                // Trust rank 4 is Ceraa's compaction-high claim
+                // (see claimParams in the Ceraa migration): harvest
+                // and migrated claims must compare on one scale or
+                // a correction could never retire a migrated fact.
+                trust: 4,
+                author_id: author_id.map(str::to_string),
                 ..Default::default()
             };
             match self.insert_claim(&input) {
@@ -653,6 +985,7 @@ impl Engine {
                 }
                 Ok((_, InsertOutcome::Deduped)) => report.deduped += 1,
                 Ok((_, InsertOutcome::BlockedResurrection)) => report.blocked_resurrections += 1,
+                Ok((_, InsertOutcome::Retired)) => report.deduped += 1,
                 Err(_) => {}
             }
         }
@@ -845,6 +1178,7 @@ struct Candidate {
     status: String,
     source: String,
     session: Option<String>,
+    author_id: Option<String>,
     trust: i64,
     confidence: f64,
     usage: i64,
@@ -897,6 +1231,7 @@ fn claim_candidate(
     opened: i64,
     recorded_at: i64,
     session: Option<String>,
+    author_id: Option<String>,
 ) -> Candidate {
     Candidate {
         kind: "claim".to_string(),
@@ -910,6 +1245,7 @@ fn claim_candidate(
         status,
         source,
         session,
+        author_id,
         trust,
         confidence,
         usage,
@@ -950,6 +1286,7 @@ fn note_candidate(
         status: "active".to_string(),
         source,
         session: None,
+        author_id: None,
         trust: 0,
         confidence: 0.8,
         usage,
@@ -996,6 +1333,7 @@ fn episode_candidate(
         status: "active".to_string(),
         source: "episode".to_string(),
         session,
+        author_id: None,
         trust: 0,
         confidence: importance.clamp(0.0, 1.0),
         usage,
@@ -1024,7 +1362,7 @@ fn parse_iso_ms(at: &str) -> Option<i64> {
     Some(days * 86_400_000)
 }
 
-const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session";
+const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id";
 const NOTE_CAND_COLS: &str =
     "n.id, n.kind, n.name, n.body, n.scope, n.source, n.usage, n.opened, n.updated_at";
 const EPISODE_CAND_COLS: &str =
@@ -1033,7 +1371,7 @@ const EPISODE_CAND_COLS: &str =
 fn row_claim_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
     Ok(claim_candidate(
         r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
-        r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+        r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
     ))
 }
 
@@ -1353,6 +1691,8 @@ pub struct MatchHit {
     pub score: f64,
     pub source: String,
     pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
     /// Best chunk cosine when the semantic leg scored this hit.
     pub cosine: Option<f64>,
     /// Lexical score before semantic bonus and multipliers.
@@ -1455,14 +1795,23 @@ impl Engine {
     /// first) and scored in the same pass. Scoring is the Ceraa matcher
     /// (field-weighted BM25, bigram boost, trigram tiebreaker, entity
     /// score, recency decay, usage demotion) plus a semantic bonus for
-    /// cosines at or above SEMANTIC_THRESHOLD, trust and confidence
+    /// cosines at or above the surface floor, trust and confidence
     /// weights for claims, and a superseded demotion in archive recall.
     ///
     /// Admission: in match mode a hit needs the lexical evidence gate
     /// plus confidence floor, or semantic admission (cosine at or above
-    /// threshold on a multi-token query; a lone token's cosine to a
-    /// document containing it is lexical evidence, already gated). In
-    /// recall mode any lexical or semantic hit is admitted.
+    /// MATCH_SEMANTIC_THRESHOLD on a multi-token query; a lone token's
+    /// cosine to a document containing it is lexical evidence, already
+    /// gated). In recall mode any lexical hit, or a semantic hit at or
+    /// above SEMANTIC_THRESHOLD, is admitted. Both surfaces raise the
+    /// floor for short queries, drop semantic-only hits below the
+    /// relative drop-off from the best in-scope cosine in match mode
+    /// and on the small tier (explicit recall keeps its tail), cap
+    /// semantic-only hits on the small tier, and disable the semantic
+    /// leg for query/doc pairs the local WordPiece vocab cannot
+    /// represent or that cross scripts (calibration and rationale in
+    /// mem::hybrid). Guard inputs come only from scope-filtered
+    /// candidates, so out-of-scope rows cannot move them.
     fn search(
         &self,
         query: &str,
@@ -1481,13 +1830,28 @@ impl Engine {
         let term_weights = matcher::query_weights(&query_tokens);
         let vis = visible_scopes(scope);
         let model = self.embedder.model_id();
+        // Cosine guards: recall keeps the weak-paraphrase floor, match
+        // (auto-injection) faces the stricter one, short queries the
+        // raised one on either surface. A query the local vocab cannot
+        // represent (UNK ratio over the max) runs lexical only.
+        let base_floor = if include_superseded {
+            SEMANTIC_THRESHOLD
+        } else {
+            MATCH_SEMANTIC_THRESHOLD
+        };
+        let floor = hybrid::effective_floor(base_floor, query_tokens.len());
+        let query_script = hybrid::dominant_script(query);
+        let semantic_query_ok = hybrid::semantic_query_ok(&self.embedder, query);
         // Query vector outside the lock; embedder failure degrades to
         // lexical only, never to an error.
-        let qvec: Option<Vec<f32>> = self
-            .embedder
-            .embed(query)
-            .ok()
-            .map(|v| v.iter().map(|x| *x as f32).collect());
+        let qvec: Option<Vec<f32>> = if semantic_query_ok {
+            self.embedder
+                .embed(query)
+                .ok()
+                .map(|v| v.iter().map(|x| *x as f32).collect())
+        } else {
+            None
+        };
         let q_quant = qvec.as_ref().map(|q| quantize_i8(q));
 
         let mut candidates: HashMap<(String, String), Candidate> = HashMap::new();
@@ -1584,7 +1948,7 @@ impl Engine {
                         .sum();
                     let cosine = dot as f64 * *qscale as f64 * scale as f64;
                     let key = (kind.to_string(), id);
-                    if cosine >= SEMANTIC_THRESHOLD || candidates.contains_key(&key) {
+                    if cosine >= floor || candidates.contains_key(&key) {
                         let entry = cosines.entry(key).or_insert(f64::MIN);
                         if cosine > *entry {
                             *entry = cosine;
@@ -1626,7 +1990,7 @@ impl Engine {
                 self.store_vectors(&cand.kind, &cand.id, &vectors);
             }
             if let Some(cosine) = best {
-                if cosine >= SEMANTIC_THRESHOLD || candidates.contains_key(&key) {
+                if cosine >= floor || candidates.contains_key(&key) {
                     cosines.insert(key.clone(), cosine);
                 }
             }
@@ -1648,16 +2012,36 @@ impl Engine {
             }
         }
 
-        // Score and gate.
+        // Score and gate. First pass computes lexical evidence and the
+        // guard-passing cosine per candidate; admission needs the best
+        // in-scope cosine (relative drop-off), so it runs second.
         let query_entity_keys = matcher::query_entity_keys(query);
         let mut entity_df_cache: HashMap<String, usize> = HashMap::new();
         let now = now_ms();
-        let mut hits: Vec<MatchHit> = Vec::new();
+        let mut pending: Vec<(Candidate, f64, bool, Option<f64>)> = Vec::new();
+        let mut top_cosine = f64::MIN;
         for cand in candidates.into_values() {
             let key = (cand.kind.clone(), cand.id.clone());
-            let cosine = cosines.get(&key).copied();
-            let semantic_admitted = cosine.map(|c| c >= SEMANTIC_THRESHOLD).unwrap_or(false)
-                && (include_superseded || query_tokens.len() >= 2);
+            // Doc-side UNK/script guard: a document the local vocab
+            // cannot represent, or in a different script than the
+            // query, contributes no cosine (admission, bonus, or the
+            // drop-off top). Lexical evidence is unaffected. Chunk
+            // texts are the embedded surface; one good chunk is enough.
+            // Guard only at or above the floor, where admission or
+            // bonus depends on it; below it the cosine is inert.
+            let cosine = cosines.get(&key).copied().filter(|c| {
+                if *c < floor {
+                    return true;
+                }
+                let chunk_texts = cand.chunk_texts();
+                let refs: Vec<&str> = chunk_texts.iter().map(|t| t.as_str()).collect();
+                hybrid::doc_semantic_ok(&self.embedder, query_script, &refs)
+            });
+            if let Some(c) = cosine {
+                if c >= floor && c > top_cosine {
+                    top_cosine = c;
+                }
+            }
 
             let field_tokens: Vec<Vec<String>> = cand
                 .fields
@@ -1737,11 +2121,33 @@ impl Engine {
                 raw >= matcher::MIN_MATCH_SCORE
                     && matcher::lexical_gate(evidence.len(), entity, bigram, single, lexical)
             };
+            pending.push((cand, raw, lexical_admitted, cosine));
+        }
+
+        let mut hits: Vec<(MatchHit, bool)> = Vec::new();
+        for (cand, raw, lexical_admitted, cosine) in pending {
+            // Semantic admission: at or above the surface floor, within
+            // the relative drop-off of the best in-scope cosine when it
+            // has no lexical admission of its own, and (match mode) on
+            // a multi-token query.
+            // Drop-off bounds injection (match, any tier) and the
+            // small tier; explicit standard/large recall keeps the
+            // full above-floor tail the user asked to search.
+            let dropoff_applies = !include_superseded || budget.tier == "small";
+            let semantic_admitted = cosine
+                .map(|c| {
+                    c >= floor
+                        && (lexical_admitted
+                            || !dropoff_applies
+                            || hybrid::within_dropoff(c, top_cosine))
+                })
+                .unwrap_or(false)
+                && (include_superseded || query_tokens.len() >= 2);
             if !lexical_admitted && !semantic_admitted {
                 continue;
             }
             let semantic = cosine
-                .map(|c| matcher::semantic_bonus(c, SEMANTIC_THRESHOLD))
+                .map(|c| matcher::semantic_bonus(c, floor))
                 .unwrap_or(0.0);
             let age_days = ((now - cand.recorded_at).max(0) as f64) / 86_400_000.0;
             let mut score = (matcher::lexical_rank_score(raw) + semantic)
@@ -1757,24 +2163,29 @@ impl Engine {
                     score *= matcher::SAME_SESSION_BOOST;
                 }
             }
-            hits.push(MatchHit {
-                id: cand.id,
-                kind: cand.display_kind,
-                text: cand.text,
-                scope: cand.scope,
-                status: cand.status,
-                score,
-                source: cand.source,
-                session: cand.session,
-                cosine,
-                lexical_score: raw,
-                recorded_at: cand.recorded_at,
-            });
+            hits.push((
+                MatchHit {
+                    id: cand.id,
+                    kind: cand.display_kind,
+                    text: cand.text,
+                    scope: cand.scope,
+                    status: cand.status,
+                    score,
+                    source: cand.source,
+                    session: cand.session,
+                    author_id: cand.author_id,
+                    cosine,
+                    lexical_score: raw,
+                    recorded_at: cand.recorded_at,
+                },
+                !lexical_admitted,
+            ));
         }
 
         // Annotate undetermined among claim hits.
         let mut claims: Vec<Claim> = hits
             .iter()
+            .map(|(h, _)| h)
             .filter(|h| !h.kind.starts_with("note:") && h.kind != "episode")
             .filter_map(|h| {
                 self.claims_where("WHERE id=?1", params![h.id])
@@ -1788,20 +2199,41 @@ impl Engine {
             .filter(|c| c.status == "undetermined")
             .map(|c| c.id)
             .collect();
-        for hit in hits.iter_mut() {
+        for (hit, _) in hits.iter_mut() {
             if undetermined.contains(&hit.id) {
                 hit.status = "undetermined".to_string();
             }
         }
         hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
+            b.0.score
+                .partial_cmp(&a.0.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(b.recorded_at.cmp(&a.recorded_at))
-                .then(a.id.cmp(&b.id))
+                .then(b.0.recorded_at.cmp(&a.0.recorded_at))
+                .then(a.0.id.cmp(&b.0.id))
         });
+        // Small-tier semantic-only cap, before truncation so lexical
+        // hits refill the slots. Strong cosines are exempt. Every hit
+        // here is already scope-filtered, so the cap cannot be filled
+        // or displaced by out-of-scope rows.
+        if budget.tier == "small" {
+            let mut kept_semantic_only = 0usize;
+            hits.retain(|(hit, semantic_only)| {
+                if !semantic_only {
+                    return true;
+                }
+                let cosine = hit.cosine.unwrap_or(0.0);
+                if hybrid::semantic_only_cap_allows(kept_semantic_only, cosine) {
+                    if cosine < STRONG_COSINE {
+                        kept_semantic_only += 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         hits.truncate(limit);
-        hits
+        hits.into_iter().map(|(hit, _)| hit).collect()
     }
 
     fn bump_counters(&self, hits: &[MatchHit], column: &str) {
@@ -2214,24 +2646,18 @@ impl Engine {
                 valid_from: v["valid_from"].as_i64(),
                 recorded_at: v["recorded_at"].as_i64(),
                 id: v["id"].as_str().map(|s| s.to_string()),
+                // Status rides the insert itself: a retired claim
+                // never passes through active, in any line order,
+                // and re-importing the same file converges instead
+                // of resurrecting what it retired.
+                status: v["status"].as_str().map(|s| s.to_string()),
+                supersedes: v["supersedes"].as_str().map(|s| s.to_string()),
+                author_id: v["author_id"].as_str().map(|s| s.to_string()),
             };
             match self.insert_claim(&input) {
                 Ok((_, InsertOutcome::Inserted(_))) => inserted += 1,
+                Ok((_, InsertOutcome::Retired)) => inserted += 1,
                 _ => skipped += 1,
-            }
-            // Preserve forgotten/superseded status from the export.
-            if let (Some(id), Some(status)) = (v["id"].as_str(), v["status"].as_str()) {
-                if status == "forgotten" || status == "superseded" {
-                    let c = self.conn.lock().unwrap();
-                    let _ = c.execute("UPDATE claims SET status=?1 WHERE id=?2", params![status, id]);
-                    if status == "forgotten" {
-                        let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
-                        let _ = c.execute(
-                            "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
-                            params![id],
-                        );
-                    }
-                }
             }
         }
         json!({ "inserted": inserted, "skipped": skipped })
@@ -2336,6 +2762,12 @@ impl Engine {
             "version": env!("CARGO_PKG_VERSION"),
             "embedder": self.embedder.model_id(),
             "semantic_threshold": SEMANTIC_THRESHOLD,
+            "match_semantic_threshold": MATCH_SEMANTIC_THRESHOLD,
+            "short_query_semantic_threshold": hybrid::SHORT_QUERY_SEMANTIC_THRESHOLD,
+            "semantic_relative_dropoff": hybrid::RELATIVE_DROPOFF,
+            "semantic_only_cap_small": SEMANTIC_ONLY_CAP_SMALL,
+            "semantic_strong_cosine": STRONG_COSINE,
+            "semantic_unk_ratio_max": hybrid::UNK_RATIO_MAX,
             "vectors": c.query_row("SELECT COUNT(*) FROM engine_vectors", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
             "episodes": c.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
             "tiers": [tier_budget("small"), tier_budget("standard"), tier_budget("large")],

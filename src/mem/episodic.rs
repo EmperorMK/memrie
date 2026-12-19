@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::collections::HashMap;
 
 use crate::embedder::{Embedder, TernlightEmbedder};
+use crate::matcher;
 use crate::mem::hybrid;
 use crate::store::{EpisodeRow, Store};
 use crate::util::{fnv64, now_iso};
@@ -108,18 +109,51 @@ impl EpisodicMemory {
             .zip(texts.iter())
             .map(|(r, t)| (r.id.as_str(), t.as_str()))
             .collect();
-        let qvec = hybrid::query_vector(&self.embedder, query);
+        // Cosine guards as in semantic recall (see mem::hybrid).
+        let floor = hybrid::effective_floor(
+            hybrid::SEMANTIC_THRESHOLD,
+            matcher::tokenize(query).len(),
+        );
+        let query_script = hybrid::dominant_script(query);
+        let qvec = if hybrid::semantic_query_ok(&*self.embedder, query) {
+            hybrid::query_vector(&self.embedder, query)
+        } else {
+            None
+        };
         let cosines = hybrid::cosines(&self.store, &self.embedder, "episode", &items, qvec.as_deref());
 
-        let mut scored: Vec<(f64, EpisodeRow)> = Vec::new();
-        for row in rows {
+        let mut pending: Vec<(Option<f64>, Option<f64>, EpisodeRow)> = Vec::new();
+        let mut top_cosine = f64::MIN;
+        for (row, text) in rows.into_iter().zip(texts.iter()) {
             let rank = fts_score.get(&row.id).copied();
-            let cosine = cosines.get(&row.id).copied();
-            if !hybrid::admitted(rank, cosine) {
+            let cosine = cosines.get(&row.id).copied().filter(|c| {
+                *c < floor
+                    || hybrid::doc_semantic_ok(&*self.embedder, query_script, &[text.as_str()])
+            });
+            if let Some(c) = cosine {
+                if c >= floor && c > top_cosine {
+                    top_cosine = c;
+                }
+            }
+            pending.push((rank, cosine, row));
+        }
+
+        let mut scored: Vec<(f64, bool, Option<f64>, EpisodeRow)> = Vec::new();
+        for (rank, cosine, row) in pending {
+            if !hybrid::admitted(rank, cosine, floor) {
+                continue;
+            }
+            let semantic_only = rank.is_none();
+            if semantic_only
+                && limit <= 5
+                && !cosine
+                    .map(|c| hybrid::within_dropoff(c, top_cosine))
+                    .unwrap_or(false)
+            {
                 continue;
             }
             let boost = row.importance * 0.03;
-            scored.push((hybrid::fuse(rank, cosine) + boost, row));
+            scored.push((hybrid::fuse(rank, cosine, floor) + boost, semantic_only, cosine, row));
         }
         if scored.is_empty() {
             let needle = query.trim().to_lowercase();
@@ -134,12 +168,29 @@ impl EpisodicMemory {
                     r.summary.to_lowercase().contains(&needle)
                         || r.raw.to_lowercase().contains(&needle)
                 })
-                .map(|r| (0.0, r))
+                .map(|r| (0.0, false, None, r))
                 .collect();
         }
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        if limit <= 5 {
+            let mut kept_semantic_only = 0usize;
+            scored.retain(|(_, semantic_only, cosine, _)| {
+                if !semantic_only {
+                    return true;
+                }
+                let cosine = cosine.unwrap_or(0.0);
+                if hybrid::semantic_only_cap_allows(kept_semantic_only, cosine) {
+                    if cosine < hybrid::STRONG_COSINE {
+                        kept_semantic_only += 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         scored.truncate(limit);
-        scored.into_iter().map(|(_, row)| row).collect()
+        scored.into_iter().map(|(_, _, _, row)| row).collect()
     }
 }
 

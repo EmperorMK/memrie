@@ -619,6 +619,21 @@ mod tests {
     }
 
     #[test]
+    fn lexical_rank_score_normalizes_before_blend() {
+        // Raw BM25 is unbounded; ranking must saturate so one exact
+        // term cannot drown the semantic bonus linearly.
+        assert_eq!(lexical_rank_score(0.0), 0.0);
+        assert_eq!(lexical_rank_score(-1.0), 0.0);
+        assert!(lexical_rank_score(1.0) < lexical_rank_score(4.0));
+        assert!(lexical_rank_score(4.0) < lexical_rank_score(40.0));
+        assert!(lexical_rank_score(1_000.0) <= LEXICAL_RANK_WEIGHT);
+        // Semantic bonus is likewise bounded and floor-relative.
+        assert_eq!(semantic_bonus(0.10, 0.12), 0.0);
+        assert_eq!(semantic_bonus(0.12, 0.12), 0.0);
+        assert!((semantic_bonus(1.0, 0.12) - SEMANTIC_BONUS_WEIGHT).abs() < 1e-9);
+    }
+
+    #[test]
     fn decay_and_usage_parity() {
         assert!((recency_weight(0.0) - 1.3).abs() < 1e-9);
         assert!((recency_weight(14.0) - (0.75 + 0.55 * (-1.0f64).exp())).abs() < 1e-9);

@@ -451,8 +451,8 @@ fn forgotten_and_superseded_semantic_lifecycle() {
     assert_eq!(hit_texts(&recalled).len(), 0, "forgotten must not resurface semantically: {recalled}");
 
     let e = engine();
-    e.harvest(None, "owner", "## Memory Harvest\n- preference: editor = nano\n");
-    e.harvest(None, "owner", "## Memory Harvest\n- correction: editor = vim\n");
+    e.harvest(None, "owner", "## Memory Harvest\n- preference: editor = nano\n", None);
+    e.harvest(None, "owner", "## Memory Harvest\n- correction: editor = vim\n", None);
     let matched = e.match_query("editor nano", "owner", "standard", &[]);
     assert!(!matched["text"].as_str().unwrap().contains("nano"), "superseded in match: {matched}");
     let recalled = e.recall("editor nano", "owner", "standard");

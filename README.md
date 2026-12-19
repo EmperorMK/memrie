@@ -1,6 +1,6 @@
 # memrie
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/EmperorMK/memrie)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue)](https://github.com/EmperorMK/memrie)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 
@@ -18,7 +18,7 @@ Install the prebuilt binary (Linux amd64 and arm64):
 The installer reads `releases/latest`, downloads the build for your
 platform, verifies its sha256 against the release manifest, and installs to
 `~/.local/bin/memrie`. Pin a version with
-`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.5.0`, or pass
+`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.6.0`, or pass
 `--no-modify-path` to leave your shell profile alone. There is no macOS
 build yet.
 
@@ -32,7 +32,7 @@ recall fuses SQLite FTS5 BM25 with local semantic vectors, so
 still land:
 
     $ memrie --version
-    memrie 0.5.0
+    memrie 0.6.0
     $ memrie memory semantic --add "User prefers direct answers"
     {
       "id": "1ddc313c3588ccf9"
@@ -184,13 +184,25 @@ BM25, synonym clusters at 0.6, entity identifiers, bigram boost,
 evidence gate, recency decay, usage demotion for memories shown but
 never opened) plus claim trust and confidence. The semantic leg
 streams int8 Ternlight chunk vectors (one vector per chunk, so a
-needle deep in a long note is not diluted) and admits paraphrases at
-cosine 0.12 or above. Scope and status filter in SQL on every leg
-before ranking or limits. `match` is the gated related-memory block
-under tier limit and token budget; `recall` is the ungated archive
-search, superseded claims included and marked, forgotten ones gone.
-Legacy rows without vectors backfill lazily on search and in
-consolidation.
+needle deep in a long note is not diluted). Its cosine floors are
+calibrated in `examples/cosine_calibration.rs` (20 paraphrase
+positives, 100 unrelated negatives, 380 in-corpus negatives, all
+through the quantized production path): no single floor separates
+the classes, so `recall` admits paraphrases at cosine 0.12 or above
+(the weakest true paraphrase measured 0.130), `match` auto-injection
+requires 0.20, queries under four content tokens require 0.35 on
+either surface, semantic-only hits in `match` and on the small tier
+must sit within 0.10 of the best in-scope cosine (explicit `recall`
+keeps its tail), the small tier caps semantic-only hits at two
+unless cosine is 0.55 or above, and query/doc pairs the local
+WordPiece vocab cannot represent (UNK ratio over 0.25) or that cross
+scripts get no semantic admission. Scope and status filter in SQL on
+every leg before ranking or limits, and every guard input comes from
+scope-filtered candidates only. `match` is the gated related-memory
+block under tier limit and token budget; `recall` is the ungated
+archive search, superseded claims included and marked, forgotten
+ones gone. Legacy rows without vectors backfill lazily on search and
+in consolidation.
 
 ## Usage
 
@@ -233,7 +245,7 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex. Dedup is by normalized text, so the same fact
   added twice bumps its recall count instead of duplicating.
-- `serve` health reports the binary version (`0.5.0`).
+- `serve` health reports the binary version (`0.6.0`).
 - Rust rewrite of `memrie-cli` 0.2.x. Existing `memrie.db` files open
   as-is: the embeddings table and cache model stamp are additive, and
   stored vectors are stamped by model so swapping embedders rebuilds

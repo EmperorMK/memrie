@@ -12,6 +12,19 @@ pub trait Embedder: Send + Sync {
     fn model_id(&self) -> String {
         "unknown".to_string()
     }
+    /// Share of WordPiece tokens that fell back to [UNK], when the
+    /// embedder tokenizes locally with a fixed vocab. None for remote
+    /// embedders: their tokenization is theirs, and multilingual
+    /// models must not inherit the local English vocab's guards
+    /// (UNK ratio, script mismatch) in mem::hybrid.
+    fn wordpiece_unk_ratio(&self, _text: &str) -> Option<f64> {
+        None
+    }
+    /// Whether the local-vocab semantic guards (UNK ratio, script
+    /// mismatch) apply to this embedder's cosines.
+    fn semantic_guards_apply(&self) -> bool {
+        false
+    }
 }
 
 /// Local semantic embedder: Ternlight mini, vendored in vendor/ternlight.
@@ -84,6 +97,36 @@ impl Embedder for TernlightEmbedder {
 
     fn model_id(&self) -> String {
         "ternlight-mini-int4-v1".to_string()
+    }
+
+    fn wordpiece_unk_ratio(&self, text: &str) -> Option<f64> {
+        // Same chunking the embedding path uses, so the ratio describes
+        // the tokens that actually produced the vector (each chunk is
+        // truncated at 128 wordpieces by the tokenizer, as in embed).
+        let mut unk = 0usize;
+        let mut body = 0usize;
+        for part in chunks(text) {
+            for id in tern_engine::tokenize(part) {
+                match id {
+                    // [PAD], [CLS], [SEP], [MASK]: structure, not content.
+                    0 | 101 | 102 | 103 => {}
+                    100 => {
+                        unk += 1;
+                        body += 1;
+                    }
+                    _ => body += 1,
+                }
+            }
+        }
+        if body == 0 {
+            // Nothing the vocab can represent: semantic leg has no signal.
+            return Some(1.0);
+        }
+        Some(unk as f64 / body as f64)
+    }
+
+    fn semantic_guards_apply(&self) -> bool {
+        true
     }
 
     fn embed(&self, text: &str) -> Result<Vec<f64>, String> {
