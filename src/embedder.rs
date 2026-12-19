@@ -36,9 +36,16 @@ impl Default for TernlightEmbedder {
 /// slices of the original text (no joined-string allocations).
 /// BERT wordpieces run longer than words, so 80 words stays inside.
 fn chunks(text: &str) -> Vec<&str> {
+    text_chunks(text, 16)
+}
+
+/// Overlapping word windows that fit the 128-token input, capped at
+/// `max_chunks`. The engine stores one vector per chunk for long notes
+/// and episodes so a needle deep in the text is not mean-pooled away;
+/// the embedder itself mean-pools these windows for a single vector.
+pub fn text_chunks(text: &str, max_chunks: usize) -> Vec<&str> {
     const WORDS: usize = 80;
     const STEP: usize = 64;
-    const MAX_CHUNKS: usize = 16;
     let mut starts: Vec<usize> = Vec::new();
     let mut in_word = false;
     for (i, c) in text.char_indices() {
@@ -54,7 +61,7 @@ fn chunks(text: &str) -> Vec<&str> {
     }
     let mut out = Vec::new();
     let mut start = 0;
-    while start < starts.len() && out.len() < MAX_CHUNKS {
+    while start < starts.len() && out.len() < max_chunks {
         let end_word = (start + WORDS).min(starts.len());
         let end = if end_word == starts.len() {
             text.len()

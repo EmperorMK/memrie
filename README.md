@@ -161,8 +161,8 @@ for harnesses that want Memrie as their memory engine:
 
 Methods: `hello`, `harvest`, `claim`, `bond`, `bond_manual`, `match`,
 `hot_delta`, `forget`, `recall`, `consolidate`, `note`, `note_page`,
-`notes`, `import`, `export`, `stats`, `doctor`. Protocol version is
-in the `hello` result.
+`notes`, `episode`, `import`, `export`, `stats`, `doctor`. Protocol
+version is in the `hello` result.
 
 Typed claims (rule, correction, decision, preference, fact,
 constraint) carry provenance, trust, confidence, and supersession;
@@ -177,6 +177,20 @@ generated markers. Hot delta returns hard claims recorded after a
 watermark. Consolidation is hash-gated and idempotent. Import and
 export round-trip claims JSONL, bond markdown, and notes
 (topics/people/groups) trees.
+
+Matching is hybrid over claims, notes, and episodes. The lexical leg
+scores FTS5 candidates with the Ceraa matcher weights (field-weighted
+BM25, synonym clusters at 0.6, entity identifiers, bigram boost,
+evidence gate, recency decay, usage demotion for memories shown but
+never opened) plus claim trust and confidence. The semantic leg
+streams int8 Ternlight chunk vectors (one vector per chunk, so a
+needle deep in a long note is not diluted) and admits paraphrases at
+cosine 0.12 or above. Scope and status filter in SQL on every leg
+before ranking or limits. `match` is the gated related-memory block
+under tier limit and token budget; `recall` is the ungated archive
+search, superseded claims included and marked, forgotten ones gone.
+Legacy rows without vectors backfill lazily on search and in
+consolidation.
 
 ## Usage
 

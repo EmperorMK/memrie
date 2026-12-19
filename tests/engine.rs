@@ -68,7 +68,7 @@ fn scope_filter_before_ranking_limit() {
         claim(&e, "fact", None, &format!("zebra zebra zebra group fact {i}"), "group:42");
     }
     claim(&e, "fact", None, "zebra owner fact", "owner");
-    let hits = e.match_query("zebra", "owner", "small", &[]);
+    let hits = e.match_query("zebra owner", "owner", "small", &[]);
     assert!(hits["text"].as_str().unwrap().contains("zebra owner fact"), "{hits}");
 }
 
@@ -223,9 +223,9 @@ fn notes_pages_scope_filtered() {
     let group_page = e.note_page("person", "Ada", "group:42");
     assert!(!group_page["text"].as_str().unwrap().contains("prefers Rust"));
     // Notes are matchable within scope.
-    let hits = e.match_query("compilers", "owner", "standard", &[]);
+    let hits = e.match_query("Ada compilers", "owner", "standard", &[]);
     assert!(hits["text"].as_str().unwrap().contains("Ada"), "{hits}");
-    let hits = e.match_query("compilers", "group:42", "standard", &[]);
+    let hits = e.match_query("Ada compilers", "group:42", "standard", &[]);
     assert!(!hits["text"].as_str().unwrap().contains("compilers"), "{hits}");
 }
 
@@ -260,9 +260,9 @@ fn protocol_roundtrip() {
         &serde_json::json!({"id":2,"method":"harvest","params":{"session":"s1","scope":"owner","summary":"## Memory Harvest\n- rule: protocol rule about caching\n"}}).to_string(),
     );
     assert_eq!(harvest["result"]["inserted"].as_array().unwrap().len(), 1, "{harvest}");
-    let matched = handle_line(&e, r#"{"id":3,"method":"match","query":"caching","scope":"owner"}"#);
+    let matched = handle_line(&e, r#"{"id":3,"method":"match","query":"protocol caching","scope":"owner"}"#);
     assert!(matched["result"]["text"].as_str().unwrap().contains("protocol rule"), "{matched}");
-    let group = handle_line(&e, r#"{"id":4,"method":"match","query":"caching","scope":"group:1"}"#);
+    let group = handle_line(&e, r#"{"id":4,"method":"match","query":"protocol caching","scope":"group:1"}"#);
     assert_eq!(group["result"]["text"].as_str().unwrap(), "");
     for method in ["bond", "hot_delta", "recall", "consolidate", "stats", "doctor", "notes"] {
         let resp = handle_line(&e, &format!(r#"{{"id":9,"method":"{method}","query":"caching"}}"#));

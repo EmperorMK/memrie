@@ -1,7 +1,13 @@
-// Memory engine core (Phase A): typed claims with provenance and
-// supersession, privacy scopes enforced before ranking, compaction
-// harvest, bond generation with manual preservation, hot delta,
-// hash-gated consolidation, generated notes pages, tier budgets.
+// Memory engine core: typed claims with provenance and supersession,
+// privacy scopes enforced before ranking, compaction harvest, bond
+// generation with manual preservation, hot delta, hash-gated
+// consolidation, generated notes pages, tier budgets, and hybrid
+// matching (Phase B): FTS5 lexical candidates scored with the Ceraa
+// matcher weights and evidence gate (src/matcher.rs), fused with
+// Ternlight semantic cosine over int8 chunk vectors for claims, notes,
+// and episodes. Scope and status filter in SQL on every candidate leg
+// (lexical, semantic scan, entity lookup, backfill) before any top-k,
+// so out-of-scope rows can neither leak nor displace in-scope hits.
 //
 // Scope model (strict isolation, both directions):
 //   "owner"       sees owner + shared
@@ -12,7 +18,7 @@
 // ranking, top-k, or budget truncation, so a high-scoring out-of-scope
 // row can never displace or leak into an in-scope result.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,8 +26,10 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::embedder::Embedder;
-use crate::store::fts_query;
+use crate::embedder::{text_chunks, Embedder, TernlightEmbedder};
+use crate::matcher;
+use crate::mem::hybrid::SEMANTIC_THRESHOLD;
+use crate::store::quantize_i8;
 use crate::tokens::estimate_tokens;
 use crate::util::fnv64;
 
@@ -41,13 +49,19 @@ pub struct TierBudget {
     pub hot_delta_tokens: usize,
     pub match_limit: usize,
     pub recall_limit: usize,
+    /// Chunk vectors streamed per kind in one semantic scan.
+    pub semantic_scan_limit: usize,
+    /// Lexical candidates taken per kind before scoring.
+    pub candidate_limit: usize,
+    /// Legacy rows embedded (backfilled) per search, newest first.
+    pub backfill_limit: usize,
 }
 
 pub fn tier_budget(tier: &str) -> TierBudget {
     match tier {
-        "small" => TierBudget { tier: "small", bond_tokens: 600, match_tokens: 400, hot_delta_tokens: 200, match_limit: 5, recall_limit: 10 },
-        "large" => TierBudget { tier: "large", bond_tokens: 4000, match_tokens: 2500, hot_delta_tokens: 1000, match_limit: 20, recall_limit: 50 },
-        _ => TierBudget { tier: "standard", bond_tokens: 1500, match_tokens: 1000, hot_delta_tokens: 500, match_limit: 10, recall_limit: 25 },
+        "small" => TierBudget { tier: "small", bond_tokens: 600, match_tokens: 400, hot_delta_tokens: 200, match_limit: 5, recall_limit: 10, semantic_scan_limit: 2_000, candidate_limit: 40, backfill_limit: 16 },
+        "large" => TierBudget { tier: "large", bond_tokens: 4000, match_tokens: 2500, hot_delta_tokens: 1000, match_limit: 20, recall_limit: 50, semantic_scan_limit: 20_000, candidate_limit: 160, backfill_limit: 64 },
+        _ => TierBudget { tier: "standard", bond_tokens: 1500, match_tokens: 1000, hot_delta_tokens: 500, match_limit: 10, recall_limit: 25, semantic_scan_limit: 10_000, candidate_limit: 80, backfill_limit: 32 },
     }
 }
 
@@ -133,6 +147,23 @@ pub struct HarvestReport {
 pub struct Engine {
     conn: Mutex<Connection>,
     path: String,
+    embedder: TernlightEmbedder,
+}
+
+/// Additive column migration for databases written before a column
+/// existed. Defaults are chosen privacy-safe: legacy episodes belong to
+/// the owner scope, never shared.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
+    let has: bool = conn
+        .prepare(&format!(
+            "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"
+        ))
+        .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if !has {
+        let _ = conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl};"));
+    }
 }
 
 const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, recorded_at, usage";
@@ -218,10 +249,52 @@ impl Engine {
             CREATE TABLE IF NOT EXISTS engine_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS engine_vectors (
+                kind TEXT NOT NULL,
+                id TEXT NOT NULL,
+                chunk INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                PRIMARY KEY (kind, id, chunk, model)
+            );
+            CREATE TABLE IF NOT EXISTS episodes (
+                id TEXT PRIMARY KEY,
+                at TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                raw TEXT NOT NULL DEFAULT '',
+                importance REAL DEFAULT 0.5,
+                scope TEXT NOT NULL DEFAULT 'owner',
+                session TEXT,
+                recorded_at INTEGER NOT NULL DEFAULT 0,
+                usage INTEGER NOT NULL DEFAULT 0,
+                opened INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                id UNINDEXED, summary, raw, tokenize='porter unicode61'
             );",
         )
         .map_err(|e| format!("init engine db: {e}"))?;
-        Ok(Engine { conn: Mutex::new(conn), path: path.to_string() })
+        // Additive migrations: Phase A databases gain opened counters;
+        // store-written episode tables gain scope/session/usage columns
+        // (legacy episodes default to owner scope, never shared).
+        ensure_column(&conn, "claims", "opened", "opened INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "notes", "usage", "usage INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "notes", "opened", "opened INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "episodes", "scope", "scope TEXT NOT NULL DEFAULT 'owner'");
+        ensure_column(&conn, "episodes", "session", "session TEXT");
+        ensure_column(&conn, "episodes", "recorded_at", "recorded_at INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "episodes", "usage", "usage INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "episodes", "opened", "opened INTEGER NOT NULL DEFAULT 0");
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS episodes_scope ON episodes(scope, recorded_at);
+             INSERT INTO episodes_fts(id, summary, raw)
+                 SELECT id, summary, raw FROM episodes
+                 WHERE id NOT IN (SELECT id FROM episodes_fts);
+             DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes);",
+        );
+        Ok(Engine { conn: Mutex::new(conn), path: path.to_string(), embedder: TernlightEmbedder::new() })
     }
 
     pub fn path(&self) -> &str {
@@ -366,6 +439,7 @@ impl Engine {
                 );
             }
         }
+        self.index_doc("claim", &claim.id, &[claim.text.clone()]);
         let mut out = claim;
         out.supersedes = if superseded.is_empty() { None } else { Some(superseded.join(",")) };
         Ok((out, InsertOutcome::Inserted(superseded)))
@@ -426,6 +500,10 @@ impl Engine {
             for id in &forgotten {
                 let _ = c.execute("UPDATE claims SET status='forgotten' WHERE id=?1", params![id]);
                 let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+                let _ = c.execute(
+                    "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
+                    params![id],
+                );
             }
         }
         json!({ "forgotten": forgotten, "count": forgotten.len(), "scope": normalize_scope(scope) })
@@ -746,44 +824,597 @@ pub fn slice_tokens(text: &str, budget_tokens: usize) -> String {
     out.join("\n")
 }
 
+// ── match candidates ────────────────────────────────────────────────
+// One scored document from any leg: a claim, a note, or an episode,
+// with field-weighted texts for lexical scoring and a chunk seed for
+// semantic vectors. Every constructor query filters scope (and claim
+// status) in SQL, before ranking or limits.
+
+const MAX_CHUNKS_PER_DOC: usize = 32;
+const CHUNK_SEED_MAX_CHARS: usize = 32_768;
+const FIELD_TEXT_MAX_CHARS: usize = 8_192;
+
+struct Candidate {
+    /// claim | note | episode (vector kind)
+    kind: String,
+    /// claim kind, note:<kind>, or episode (display / hit kind)
+    display_kind: String,
+    id: String,
+    text: String,
+    scope: String,
+    status: String,
+    source: String,
+    session: Option<String>,
+    trust: i64,
+    confidence: f64,
+    usage: i64,
+    opened: i64,
+    recorded_at: i64,
+    fields: Vec<(f64, String)>,
+    chunk_seed: String,
+    chunk_prefix: Option<String>,
+}
+
+impl Candidate {
+    /// Chunk texts for vector indexing: overlapping windows that fit
+    /// the embedder input, one vector each, so a needle deep in a long
+    /// note or episode is scored by its own chunk, not diluted by
+    /// mean-pooling the whole document.
+    fn chunk_texts(&self) -> Vec<String> {
+        let seed = if self.chunk_seed.trim().is_empty() {
+            self.text.as_str()
+        } else {
+            self.chunk_seed.as_str()
+        };
+        text_chunks(seed, MAX_CHUNKS_PER_DOC)
+            .into_iter()
+            .map(|chunk| match &self.chunk_prefix {
+                Some(prefix) => format!("{prefix}: {chunk}"),
+                None => chunk.to_string(),
+            })
+            .collect()
+    }
+}
+
+fn cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_candidate(
+    id: String,
+    kind: String,
+    text: String,
+    scope: String,
+    status: String,
+    source: String,
+    trust: i64,
+    confidence: f64,
+    usage: i64,
+    opened: i64,
+    recorded_at: i64,
+    session: Option<String>,
+) -> Candidate {
+    Candidate {
+        kind: "claim".to_string(),
+        display_kind: kind,
+        id,
+        fields: vec![(matcher::FIELD_WEIGHT_CLAIM, cap_chars(&text, FIELD_TEXT_MAX_CHARS))],
+        chunk_seed: cap_chars(&text, CHUNK_SEED_MAX_CHARS),
+        chunk_prefix: None,
+        text,
+        scope,
+        status,
+        source,
+        session,
+        trust,
+        confidence,
+        usage,
+        opened,
+        recorded_at,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn note_candidate(
+    id: String,
+    kind: String,
+    name: String,
+    body: String,
+    scope: String,
+    source: String,
+    usage: i64,
+    opened: i64,
+    updated_at: i64,
+) -> Candidate {
+    let text = if body.trim().is_empty() {
+        name.clone()
+    } else {
+        format!("{name}: {}", body.chars().take(280).collect::<String>())
+    };
+    Candidate {
+        kind: "note".to_string(),
+        display_kind: format!("note:{kind}"),
+        id,
+        fields: vec![
+            (matcher::FIELD_WEIGHT_NOTE_META, name.clone()),
+            (matcher::FIELD_WEIGHT_NOTE_BODY, cap_chars(&body, FIELD_TEXT_MAX_CHARS)),
+        ],
+        chunk_seed: cap_chars(&body, CHUNK_SEED_MAX_CHARS),
+        chunk_prefix: Some(name),
+        text,
+        scope,
+        status: "active".to_string(),
+        source,
+        session: None,
+        trust: 0,
+        confidence: 0.8,
+        usage,
+        opened,
+        recorded_at: updated_at,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn episode_candidate(
+    id: String,
+    summary: String,
+    raw: String,
+    scope: String,
+    importance: f64,
+    usage: i64,
+    opened: i64,
+    recorded_at: i64,
+    at: String,
+    session: Option<String>,
+) -> Candidate {
+    let text = if summary.trim().is_empty() {
+        raw.chars().take(280).collect::<String>()
+    } else {
+        summary.clone()
+    };
+    let recorded_at = if recorded_at > 0 {
+        recorded_at
+    } else {
+        parse_iso_ms(&at).unwrap_or(0)
+    };
+    Candidate {
+        kind: "episode".to_string(),
+        display_kind: "episode".to_string(),
+        id,
+        fields: vec![
+            (matcher::FIELD_WEIGHT_EPISODE_SUMMARY, cap_chars(&summary, FIELD_TEXT_MAX_CHARS)),
+            (matcher::FIELD_WEIGHT_EPISODE_RAW, cap_chars(&raw, FIELD_TEXT_MAX_CHARS)),
+        ],
+        chunk_seed: cap_chars(&format!("{summary}\n{raw}"), CHUNK_SEED_MAX_CHARS),
+        chunk_prefix: None,
+        text,
+        scope,
+        status: "active".to_string(),
+        source: "episode".to_string(),
+        session,
+        trust: 0,
+        confidence: importance.clamp(0.0, 1.0),
+        usage,
+        opened,
+        recorded_at,
+    }
+}
+
+/// Milliseconds for an ISO date/datetime prefix (store-written episodes
+/// carry `at` text, no recorded_at). Date part only; decay works in
+/// days, so the time of day does not matter.
+fn parse_iso_ms(at: &str) -> Option<i64> {
+    let date = at.get(..10)?;
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400_000)
+}
+
+const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session";
+const NOTE_CAND_COLS: &str =
+    "n.id, n.kind, n.name, n.body, n.scope, n.source, n.usage, n.opened, n.updated_at";
+const EPISODE_CAND_COLS: &str =
+    "e.id, e.summary, e.raw, e.scope, e.importance, e.usage, e.opened, e.recorded_at, e.at, e.session";
+
+fn row_claim_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
+    Ok(claim_candidate(
+        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+        r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+    ))
+}
+
+fn row_note_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
+    Ok(note_candidate(
+        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+        r.get(7)?, r.get(8)?,
+    ))
+}
+
+fn row_episode_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
+    Ok(episode_candidate(
+        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+        r.get(7)?, r.get(8)?, r.get(9)?,
+    ))
+}
+
+fn placeholders(vis: &[String]) -> String {
+    vis.iter().map(|_| "?").collect::<Vec<_>>().join(",")
+}
+
+fn claim_status_filter(include_superseded: bool) -> &'static str {
+    if include_superseded {
+        "c.status IN ('active','superseded')"
+    } else {
+        "c.status = 'active'"
+    }
+}
+
+fn query_candidates(
+    conn: &Connection,
+    sql: &str,
+    args: &[&dyn rusqlite::ToSql],
+    mapper: fn(&rusqlite::Row) -> rusqlite::Result<Candidate>,
+) -> Vec<Candidate> {
+    let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+    stmt.query_map(args, mapper)
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
+
+/// FTS5 lexical candidates per kind, scope and status filtered in the
+/// join, BM25-ordered so the candidate cap keeps the strongest.
+fn lexical_candidates(
+    conn: &Connection,
+    vis: &[String],
+    include_superseded: bool,
+    fts_q: &str,
+    limit_each: usize,
+) -> Vec<Candidate> {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    let lim = limit_each as i64;
+    let mut out = Vec::new();
+    let sql = format!(
+        "SELECT {CLAIM_CAND_COLS} FROM claims_fts f JOIN claims c ON c.id = f.id
+         WHERE claims_fts MATCH ? AND c.scope IN ({ph}) AND {status}
+         ORDER BY bm25(claims_fts) ASC LIMIT ?"
+    );
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&fts_q];
+    for s in vis { args.push(s); }
+    args.push(&lim);
+    out.extend(query_candidates(conn, &sql, &args, row_claim_candidate));
+
+    let sql = format!(
+        "SELECT {NOTE_CAND_COLS} FROM notes_fts f JOIN notes n ON n.id = f.id
+         WHERE notes_fts MATCH ? AND n.scope IN ({ph})
+         ORDER BY bm25(notes_fts, 0.0, 2.0, 1.0) ASC LIMIT ?"
+    );
+    out.extend(query_candidates(conn, &sql, &args, row_note_candidate));
+
+    let sql = format!(
+        "SELECT {EPISODE_CAND_COLS} FROM episodes_fts f JOIN episodes e ON e.id = f.id
+         WHERE episodes_fts MATCH ? AND e.scope IN ({ph})
+         ORDER BY bm25(episodes_fts, 0.0, 2.0, 1.0) ASC LIMIT ?"
+    );
+    out.extend(query_candidates(conn, &sql, &args, row_episode_candidate));
+    out
+}
+
+/// Documents containing an identifier key verbatim (og3.6, auxlo.xyz),
+/// which FTS tokenization would split. Scope-filtered LIKE, bounded.
+fn entity_candidates(
+    conn: &Connection,
+    vis: &[String],
+    include_superseded: bool,
+    key: &str,
+) -> Vec<Candidate> {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    let pattern = format!(
+        "%{}%",
+        key.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    );
+    let lim: i64 = 20;
+    let mut out = Vec::new();
+    let sql = format!(
+        "SELECT {CLAIM_CAND_COLS} FROM claims c
+         WHERE lower(c.text) LIKE ? ESCAPE '\\' AND c.scope IN ({ph}) AND {status}
+         ORDER BY c.recorded_at DESC LIMIT ?"
+    );
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&pattern];
+    for s in vis { args.push(s); }
+    args.push(&lim);
+    out.extend(query_candidates(conn, &sql, &args, row_claim_candidate));
+
+    let sql = format!(
+        "SELECT {NOTE_CAND_COLS} FROM notes n
+         WHERE lower(n.name || ' ' || n.body) LIKE ? ESCAPE '\\' AND n.scope IN ({ph})
+         ORDER BY n.updated_at DESC LIMIT ?"
+    );
+    out.extend(query_candidates(conn, &sql, &args, row_note_candidate));
+
+    let sql = format!(
+        "SELECT {EPISODE_CAND_COLS} FROM episodes e
+         WHERE lower(e.summary || ' ' || e.raw) LIKE ? ESCAPE '\\' AND e.scope IN ({ph})
+         ORDER BY e.recorded_at DESC LIMIT ?"
+    );
+    out.extend(query_candidates(conn, &sql, &args, row_episode_candidate));
+    out
+}
+
+/// One document by kind and id, scope and status rechecked.
+fn fetch_candidate(
+    conn: &Connection,
+    vis: &[String],
+    include_superseded: bool,
+    kind: &str,
+    id: &str,
+) -> Option<Candidate> {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&id];
+    for s in vis { args.push(s); }
+    match kind {
+        "claim" => {
+            let sql = format!(
+                "SELECT {CLAIM_CAND_COLS} FROM claims c WHERE c.id = ? AND c.scope IN ({ph}) AND {status}"
+            );
+            query_candidates(conn, &sql, &args, row_claim_candidate).into_iter().next()
+        }
+        "note" => {
+            let sql = format!(
+                "SELECT {NOTE_CAND_COLS} FROM notes n WHERE n.id = ? AND n.scope IN ({ph})"
+            );
+            query_candidates(conn, &sql, &args, row_note_candidate).into_iter().next()
+        }
+        _ => {
+            let sql = format!(
+                "SELECT {EPISODE_CAND_COLS} FROM episodes e WHERE e.id = ? AND e.scope IN ({ph})"
+            );
+            query_candidates(conn, &sql, &args, row_episode_candidate).into_iter().next()
+        }
+    }
+}
+
+/// In-scope documents with no vector for this model yet, newest first,
+/// bounded across kinds.
+fn missing_vector_candidates(
+    conn: &Connection,
+    vis: &[String],
+    include_superseded: bool,
+    model: &str,
+    cap: usize,
+) -> Vec<Candidate> {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    let lim = cap as i64;
+    let mut out = Vec::new();
+    let sql = format!(
+        "SELECT {CLAIM_CAND_COLS} FROM claims c
+         WHERE c.scope IN ({ph}) AND {status}
+           AND NOT EXISTS (SELECT 1 FROM engine_vectors v
+                           WHERE v.kind = 'claim' AND v.id = c.id AND v.model = ?)
+         ORDER BY c.recorded_at DESC LIMIT ?"
+    );
+    let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    for s in vis { args.push(s); }
+    args.push(&model);
+    args.push(&lim);
+    out.extend(query_candidates(conn, &sql, &args, row_claim_candidate));
+
+    let sql = format!(
+        "SELECT {NOTE_CAND_COLS} FROM notes n
+         WHERE n.scope IN ({ph})
+           AND NOT EXISTS (SELECT 1 FROM engine_vectors v
+                           WHERE v.kind = 'note' AND v.id = n.id AND v.model = ?)
+         ORDER BY n.updated_at DESC LIMIT ?"
+    );
+    out.extend(query_candidates(conn, &sql, &args, row_note_candidate));
+
+    let sql = format!(
+        "SELECT {EPISODE_CAND_COLS} FROM episodes e
+         WHERE e.scope IN ({ph})
+           AND NOT EXISTS (SELECT 1 FROM engine_vectors v
+                           WHERE v.kind = 'episode' AND v.id = e.id AND v.model = ?)
+         ORDER BY e.recorded_at DESC LIMIT ?"
+    );
+    out.extend(query_candidates(conn, &sql, &args, row_episode_candidate));
+
+    out.sort_by(|a, b| b.recorded_at.cmp(&a.recorded_at).then(a.id.cmp(&b.id)));
+    out.truncate(cap);
+    out
+}
+
+/// Document count and average field token length inside visible scopes.
+fn corpus_stats(conn: &Connection, vis: &[String], include_superseded: bool) -> (usize, f64) {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    // Token approximation: words are space-separated in stored prose.
+    let queries = [
+        format!(
+            "SELECT COUNT(*), COALESCE(SUM(length(c.text) - length(replace(c.text, ' ', '')) + 1), 0)
+             FROM claims c WHERE c.scope IN ({ph}) AND {status}"
+        ),
+        format!(
+            "SELECT COUNT(*), COALESCE(SUM(length(n.name) + length(n.body)
+                - length(replace(n.name || n.body, ' ', '')) + 1), 0)
+             FROM notes n WHERE n.scope IN ({ph})"
+        ),
+        format!(
+            "SELECT COUNT(*), COALESCE(SUM(length(e.summary) + length(e.raw)
+                - length(replace(e.summary || e.raw, ' ', '')) + 1), 0)
+             FROM episodes e WHERE e.scope IN ({ph})"
+        ),
+    ];
+    let args: Vec<&dyn rusqlite::ToSql> = vis.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let mut docs: i64 = 0;
+    let mut tokens: i64 = 0;
+    for sql in &queries {
+        if let Ok((count, sum)) = conn.query_row(sql, args.as_slice(), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            docs += count;
+            tokens += sum;
+        }
+    }
+    if docs == 0 {
+        return (0, 1.0);
+    }
+    (docs as usize, (tokens as f64 / docs as f64).max(1.0))
+}
+
+/// Documents containing a term, inside visible scopes only.
+fn term_df(conn: &Connection, vis: &[String], include_superseded: bool, term: &str) -> usize {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    let fts_q = format!("\"{}\"", term.replace('"', ""));
+    let queries = [
+        format!(
+            "SELECT COUNT(*) FROM claims_fts f JOIN claims c ON c.id = f.id
+             WHERE claims_fts MATCH ? AND c.scope IN ({ph}) AND {status}"
+        ),
+        format!(
+            "SELECT COUNT(*) FROM notes_fts f JOIN notes n ON n.id = f.id
+             WHERE notes_fts MATCH ? AND n.scope IN ({ph})"
+        ),
+        format!(
+            "SELECT COUNT(*) FROM episodes_fts f JOIN episodes e ON e.id = f.id
+             WHERE episodes_fts MATCH ? AND e.scope IN ({ph})"
+        ),
+    ];
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&fts_q];
+    for s in vis { args.push(s); }
+    let mut df: i64 = 0;
+    for sql in &queries {
+        df += conn
+            .query_row(sql, args.as_slice(), |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+    }
+    df.max(0) as usize
+}
+
+/// Documents containing an entity key verbatim, inside visible scopes.
+fn entity_df(conn: &Connection, vis: &[String], include_superseded: bool, key: &str) -> usize {
+    let ph = placeholders(vis);
+    let status = claim_status_filter(include_superseded);
+    let pattern = format!(
+        "%{}%",
+        key.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    );
+    let queries = [
+        format!(
+            "SELECT COUNT(*) FROM claims c
+             WHERE lower(c.text) LIKE ? ESCAPE '\\' AND c.scope IN ({ph}) AND {status}"
+        ),
+        format!(
+            "SELECT COUNT(*) FROM notes n
+             WHERE lower(n.name || ' ' || n.body) LIKE ? ESCAPE '\\' AND n.scope IN ({ph})"
+        ),
+        format!(
+            "SELECT COUNT(*) FROM episodes e
+             WHERE lower(e.summary || ' ' || e.raw) LIKE ? ESCAPE '\\' AND e.scope IN ({ph})"
+        ),
+    ];
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&pattern];
+    for s in vis { args.push(s); }
+    let mut df: i64 = 0;
+    for sql in &queries {
+        df += conn
+            .query_row(sql, args.as_slice(), |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+    }
+    df.max(0) as usize
+}
+
 // ── match / recall / notes / consolidate / import / export ─────────
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MatchHit {
     pub id: String,
+    /// Claim kind, note:<kind>, or episode.
     pub kind: String,
     pub text: String,
     pub scope: String,
     pub status: String,
     pub score: f64,
     pub source: String,
+    pub session: Option<String>,
+    /// Best chunk cosine when the semantic leg scored this hit.
+    pub cosine: Option<f64>,
+    /// Lexical score before semantic bonus and multipliers.
+    pub lexical_score: f64,
+    pub recorded_at: i64,
 }
 
 impl Engine {
-    /// Lexical match over claims and notes. Scope is a WHERE clause on
-    /// the FTS join, applied before BM25 ordering and before the tier
-    /// limit: out-of-scope rows never enter the candidate set.
+    /// Related-memory match: hybrid lexical + semantic ranking under
+    /// the Ceraa evidence gate, tier limit and token budget, shown-set
+    /// suppression, and the Ceraa per-source caps (notes at most 2,
+    /// one session's episodes at most 2). Usage (injected) counters
+    /// bump for what was actually shown.
     pub fn match_query(&self, query: &str, scope: &str, tier: &str, shown: &[String]) -> Value {
+        self.match_query_ctx(query, scope, tier, shown, None)
+    }
+
+    pub fn match_query_ctx(
+        &self,
+        query: &str,
+        scope: &str,
+        tier: &str,
+        shown: &[String],
+        session: Option<&str>,
+    ) -> Value {
         let budget = tier_budget(tier);
-        let hits = self.search(query, scope, budget.match_limit * 4, false);
+        let hits = self.search(query, scope, tier, budget.match_limit * 4, false, session);
         let shown_set: HashSet<&str> = shown.iter().map(|s| s.as_str()).collect();
         let mut picked: Vec<MatchHit> = Vec::new();
         let mut used = 0usize;
+        let mut note_count = 0usize;
+        let mut episode_sessions: HashMap<String, usize> = HashMap::new();
         for hit in hits {
             if shown_set.contains(hit.id.as_str()) {
                 continue;
+            }
+            if hit.kind.starts_with("note:") && note_count >= matcher::MAX_NOTE_MATCHES {
+                continue;
+            }
+            if hit.kind == "episode" {
+                if let Some(session) = &hit.session {
+                    let count = episode_sessions.entry(session.clone()).or_insert(0);
+                    if *count >= matcher::MAX_EPISODE_MATCHES_PER_SESSION {
+                        continue;
+                    }
+                    *count += 1;
+                }
             }
             let t = estimate_tokens(&hit.text) + 4;
             if used + t > budget.match_tokens && !picked.is_empty() {
                 continue;
             }
             used += t;
+            if hit.kind.starts_with("note:") {
+                note_count += 1;
+            }
             picked.push(hit);
             if picked.len() >= budget.match_limit {
                 break;
             }
         }
-        self.bump_usage(&picked);
+        self.bump_counters(&picked, "usage");
         let lines: Vec<String> = picked
             .iter()
             .map(|h| {
@@ -804,113 +1435,353 @@ impl Engine {
     }
 
     /// Broader archive recall: includes superseded claims (marked),
-    /// never forgotten ones, same scope filter before ranking.
+    /// never forgotten ones, no evidence gate (an explicit search is
+    /// not an injection), same scope filter before ranking. Returned
+    /// hits count as opened, lifting usage demotion.
     pub fn recall(&self, query: &str, scope: &str, tier: &str) -> Value {
         let budget = tier_budget(tier);
-        let hits = self.search(query, scope, budget.recall_limit, true);
+        let hits = self.search(query, scope, tier, budget.recall_limit, true, None);
+        self.bump_counters(&hits, "opened");
         json!({ "scope": normalize_scope(scope), "hits": hits })
     }
 
-    fn search(&self, query: &str, scope: &str, limit: usize, include_superseded: bool) -> Vec<MatchHit> {
-        let Some(match_q) = fts_query(query) else { return Vec::new() };
+    /// Hybrid search over claims, notes, and episodes.
+    ///
+    /// Candidate legs, each scope-filtered in SQL before any ranking or
+    /// limit: (1) FTS5 lexical with synonym-expanded terms, (2) Ternlight
+    /// semantic scan streaming int8 chunk vectors, best chunk cosine per
+    /// document, (3) entity identifier lookup for names FTS splits.
+    /// Legacy rows without vectors are backfilled (bounded, newest
+    /// first) and scored in the same pass. Scoring is the Ceraa matcher
+    /// (field-weighted BM25, bigram boost, trigram tiebreaker, entity
+    /// score, recency decay, usage demotion) plus a semantic bonus for
+    /// cosines at or above SEMANTIC_THRESHOLD, trust and confidence
+    /// weights for claims, and a superseded demotion in archive recall.
+    ///
+    /// Admission: in match mode a hit needs the lexical evidence gate
+    /// plus confidence floor, or semantic admission (cosine at or above
+    /// threshold on a multi-token query; a lone token's cosine to a
+    /// document containing it is lexical evidence, already gated). In
+    /// recall mode any lexical or semantic hit is admitted.
+    fn search(
+        &self,
+        query: &str,
+        scope: &str,
+        tier: &str,
+        limit: usize,
+        include_superseded: bool,
+        session: Option<&str>,
+    ) -> Vec<MatchHit> {
+        let budget = tier_budget(tier);
+        let mut query_tokens = matcher::tokenize(query);
+        query_tokens.truncate(64);
+        if query_tokens.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let term_weights = matcher::query_weights(&query_tokens);
         let vis = visible_scopes(scope);
-        let placeholders = vis.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let status_filter = if include_superseded {
-            "c.status IN ('active','superseded')"
-        } else {
-            "c.status='active'"
+        let model = self.embedder.model_id();
+        // Query vector outside the lock; embedder failure degrades to
+        // lexical only, never to an error.
+        let qvec: Option<Vec<f32>> = self
+            .embedder
+            .embed(query)
+            .ok()
+            .map(|v| v.iter().map(|x| *x as f32).collect());
+        let q_quant = qvec.as_ref().map(|q| quantize_i8(q));
+
+        let mut candidates: HashMap<(String, String), Candidate> = HashMap::new();
+        let mut cosines: HashMap<(String, String), f64> = HashMap::new();
+
+        // Corpus statistics inside the visible scopes: document count,
+        // average field length, per-term document frequency. Out-of-scope
+        // rows move none of these, so they cannot displace or gate an
+        // in-scope hit through the idf either.
+        let (doc_count, avg_len, idfs) = {
+            let c = self.conn.lock().unwrap();
+            let stats = corpus_stats(&c, &vis, include_superseded);
+            let mut idfs = HashMap::new();
+            for (term, _) in &term_weights {
+                let df = term_df(&c, &vis, include_superseded, term);
+                idfs.insert(term.clone(), matcher::idf(stats.0, df));
+            }
+            (stats.0, stats.1, idfs)
         };
-        let mut hits: Vec<MatchHit> = Vec::new();
+
+        // Leg 1: lexical FTS candidates, synonym-expanded.
         {
             let c = self.conn.lock().unwrap();
-            let sql = format!(
-                "SELECT c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.recorded_at, bm25(claims_fts)
-                 FROM claims_fts f JOIN claims c ON c.id=f.id
-                 WHERE claims_fts MATCH ? AND c.scope IN ({placeholders}) AND {status_filter}
-                 ORDER BY bm25(claims_fts) ASC LIMIT ?"
-            );
-            if let Ok(mut stmt) = c.prepare(&sql) {
-                let mut args: Vec<&dyn rusqlite::ToSql> = vec![&match_q];
+            let fts_q = term_weights
+                .iter()
+                .map(|(term, _)| format!("\"{}\"", term.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            for cand in lexical_candidates(&c, &vis, include_superseded, &fts_q, budget.candidate_limit) {
+                candidates.insert((cand.kind.clone(), cand.id.clone()), cand);
+            }
+            // Leg 3: entity identifiers FTS tokenization splits apart.
+            for key in matcher::query_identifier_keys(query) {
+                for cand in entity_candidates(&c, &vis, include_superseded, &key) {
+                    candidates
+                        .entry((cand.kind.clone(), cand.id.clone()))
+                        .or_insert(cand);
+                }
+            }
+        }
+
+        // Leg 2: semantic scan, streaming int8 chunk vectors row by row.
+        // Only the best cosine per document is kept, and only for
+        // admitted documents or lexical candidates (whose ranking the
+        // cosine still informs).
+        if let Some((qq, qscale)) = &q_quant {
+            let c = self.conn.lock().unwrap();
+            for kind in ["claim", "note", "episode"] {
+                let (join, scope_col, status_filter) = match kind {
+                    "claim" => (
+                        "JOIN claims p ON p.id = v.id",
+                        "p.scope",
+                        if include_superseded {
+                            " AND p.status IN ('active','superseded')"
+                        } else {
+                            " AND p.status = 'active'"
+                        },
+                    ),
+                    "note" => ("JOIN notes p ON p.id = v.id", "p.scope", ""),
+                    _ => ("JOIN episodes p ON p.id = v.id", "p.scope", ""),
+                };
+                let placeholders = vis.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT v.id, v.vector FROM engine_vectors v {join}
+                     WHERE v.kind = ? AND v.model = ? AND {scope_col} IN ({placeholders}){status_filter}
+                     ORDER BY p.recorded_at DESC, v.chunk ASC LIMIT ?"
+                );
+                // Notes carry updated_at, not recorded_at.
+                let sql = if kind == "note" {
+                    sql.replace("p.recorded_at", "p.updated_at")
+                } else {
+                    sql
+                };
+                let Ok(mut stmt) = c.prepare(&sql) else { continue };
+                let mut args: Vec<&dyn rusqlite::ToSql> = vec![&kind, &model];
                 for s in &vis {
                     args.push(s);
                 }
-                let lim = (limit * 4) as i64;
-                args.push(&lim);
-                if let Ok(rows) = stmt.query_map(args.as_slice(), |r| {
-                    Ok((
-                        MatchHit {
-                            id: r.get(0)?, kind: r.get(1)?, text: r.get(2)?, scope: r.get(3)?,
-                            status: r.get(4)?, source: r.get(5)?, score: 0.0,
-                        },
-                        r.get::<_, i64>(6)?, r.get::<_, f64>(7)?, r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?, r.get::<_, f64>(10)?,
-                    ))
-                }) {
-                    let now = now_ms();
-                    for row in rows.filter_map(|r| r.ok()) {
-                        let (mut hit, trust, confidence, usage, recorded_at, bm25) = row;
-                        let age_days = ((now - recorded_at).max(0) as f64) / 86_400_000.0;
-                        let decay = 0.5f64.powf(age_days / 180.0);
-                        hit.score = (-bm25) * (0.7 + 0.3 * confidence)
-                            + trust as f64 * 0.1
-                            + (usage.min(20) as f64) * 0.01
-                            + decay * 0.05;
-                        hits.push(hit);
+                let scan_limit = budget.semantic_scan_limit as i64;
+                args.push(&scan_limit);
+                let Ok(mut rows) = stmt.query(args.as_slice()) else { continue };
+                while let Ok(Some(row)) = rows.next() {
+                    let Ok(id) = row.get::<_, String>(0) else { continue };
+                    let Ok(value) = row.get_ref(1) else { continue };
+                    let Ok(blob) = value.as_blob() else { continue };
+                    if blob.len() < 5 || blob.len() - 4 != qq.len() {
+                        continue;
+                    }
+                    let scale = f32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+                    let dot: i32 = qq
+                        .iter()
+                        .zip(blob[4..].iter())
+                        .map(|(a, b)| *a as i32 * (*b as i8) as i32)
+                        .sum();
+                    let cosine = dot as f64 * *qscale as f64 * scale as f64;
+                    let key = (kind.to_string(), id);
+                    if cosine >= SEMANTIC_THRESHOLD || candidates.contains_key(&key) {
+                        let entry = cosines.entry(key).or_insert(f64::MIN);
+                        if cosine > *entry {
+                            *entry = cosine;
+                        }
                     }
                 }
             }
-            // Notes, same scope-before-ranking rule.
-            let sql = format!(
-                "SELECT n.id, n.kind, n.name, n.body, n.scope, bm25(notes_fts, 0.0, 2.0, 1.0)
-                 FROM notes_fts f JOIN notes n ON n.id=f.id
-                 WHERE notes_fts MATCH ? AND n.scope IN ({placeholders})
-                 ORDER BY bm25(notes_fts, 0.0, 2.0, 1.0) ASC LIMIT ?"
-            );
-            if let Ok(mut stmt) = c.prepare(&sql) {
-                let mut args: Vec<&dyn rusqlite::ToSql> = vec![&match_q];
-                for s in &vis {
-                    args.push(s);
+        }
+
+        // Backfill: in-scope rows with no vector for this model (legacy
+        // databases, store-written episodes) are embedded now, bounded
+        // and newest first, then scored in this same pass.
+        let missing = {
+            let c = self.conn.lock().unwrap();
+            missing_vector_candidates(&c, &vis, include_superseded, &model, budget.backfill_limit)
+        };
+        for cand in missing {
+            let key = (cand.kind.clone(), cand.id.clone());
+            let chunk_texts = cand.chunk_texts();
+            let mut best: Option<f64> = None;
+            let mut vectors: Vec<Vec<f32>> = Vec::new();
+            for text in &chunk_texts {
+                if let Ok(v) = self.embedder.embed(text) {
+                    let v32: Vec<f32> = v.iter().map(|x| *x as f32).collect();
+                    if let Some(q) = &qvec {
+                        if q.len() == v32.len() {
+                            let cosine: f64 = q
+                                .iter()
+                                .zip(v32.iter())
+                                .map(|(a, b)| *a as f64 * *b as f64)
+                                .sum();
+                            best = Some(best.map(|b: f64| b.max(cosine)).unwrap_or(cosine));
+                        }
+                    }
+                    vectors.push(v32);
                 }
-                let lim = limit as i64;
-                args.push(&lim);
-                if let Ok(rows) = stmt.query_map(args.as_slice(), |r| {
-                    Ok((
-                        r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, f64>(5)?,
-                    ))
-                }) {
-                    for (id, kind, name, body, nscope, bm25) in rows.filter_map(|r| r.ok()) {
-                        let text = if body.trim().is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{name}: {}", body.chars().take(280).collect::<String>())
-                        };
-                        hits.push(MatchHit {
-                            id, kind: format!("note:{kind}"), text, scope: nscope,
-                            status: "active".to_string(), score: -bm25, source: "notes".to_string(),
-                        });
+            }
+            if !vectors.is_empty() {
+                self.store_vectors(&cand.kind, &cand.id, &vectors);
+            }
+            if let Some(cosine) = best {
+                if cosine >= SEMANTIC_THRESHOLD || candidates.contains_key(&key) {
+                    cosines.insert(key.clone(), cosine);
+                }
+            }
+            candidates.entry(key).or_insert(cand);
+        }
+
+        // Semantic-only hits need their metadata; fetch scope-checked.
+        let semantic_only: Vec<(String, String)> = cosines
+            .keys()
+            .filter(|key| !candidates.contains_key(*key))
+            .cloned()
+            .collect();
+        if !semantic_only.is_empty() {
+            let c = self.conn.lock().unwrap();
+            for (kind, id) in semantic_only {
+                if let Some(cand) = fetch_candidate(&c, &vis, include_superseded, &kind, &id) {
+                    candidates.insert((kind, id), cand);
+                }
+            }
+        }
+
+        // Score and gate.
+        let query_entity_keys = matcher::query_entity_keys(query);
+        let mut entity_df_cache: HashMap<String, usize> = HashMap::new();
+        let now = now_ms();
+        let mut hits: Vec<MatchHit> = Vec::new();
+        for cand in candidates.into_values() {
+            let key = (cand.kind.clone(), cand.id.clone());
+            let cosine = cosines.get(&key).copied();
+            let semantic_admitted = cosine.map(|c| c >= SEMANTIC_THRESHOLD).unwrap_or(false)
+                && (include_superseded || query_tokens.len() >= 2);
+
+            let field_tokens: Vec<Vec<String>> = cand
+                .fields
+                .iter()
+                .map(|(_, text)| {
+                    let mut tokens = matcher::tokenize(text);
+                    tokens.truncate(4_000);
+                    tokens
+                })
+                .collect();
+            let mut lexical = 0.0;
+            let mut evidence: HashSet<&str> = HashSet::new();
+            for ((weight, _), tokens) in cand.fields.iter().zip(field_tokens.iter()) {
+                let mut tf: HashMap<&str, usize> = HashMap::new();
+                for tok in tokens {
+                    *tf.entry(tok.as_str()).or_insert(0) += 1;
+                }
+                lexical += weight
+                    * matcher::bm25_field(&term_weights, &idfs, &tf, tokens.len(), avg_len);
+                for (term, _) in &term_weights {
+                    if tf.contains_key(term.as_str()) {
+                        evidence.insert(term.as_str());
                     }
                 }
+            }
+            let bigram = query_tokens.windows(2).any(|pair| {
+                field_tokens.iter().any(|tokens| {
+                    tokens
+                        .windows(2)
+                        .any(|w| w[0] == pair[0] && w[1] == pair[1])
+                })
+            });
+            if bigram {
+                lexical *= matcher::BIGRAM_BOOST;
+            }
+            // Entity: a rare identifier the query and document share.
+            let doc_entity_texts: Vec<&str> =
+                cand.fields.iter().map(|(_, text)| text.as_str()).collect();
+            let doc_entities = matcher::doc_entities(&doc_entity_texts);
+            let mut entity = false;
+            for entity_key in &query_entity_keys {
+                if !doc_entities.contains(entity_key) {
+                    continue;
+                }
+                let df = *entity_df_cache.entry(entity_key.clone()).or_insert_with(|| {
+                    let c = self.conn.lock().unwrap();
+                    entity_df(&c, &vis, include_superseded, entity_key)
+                });
+                if matcher::entity_is_rare(df, doc_count) {
+                    entity = true;
+                    break;
+                }
+            }
+            if entity {
+                lexical += matcher::ENTITY_HIT_SCORE;
+            }
+            let trigram = matcher::TRIGRAM_WEIGHT
+                * matcher::trigram_overlap(
+                    &query_tokens,
+                    &field_tokens.iter().map(|t| t.as_slice()).collect::<Vec<_>>(),
+                );
+            let raw = lexical + trigram;
+            let single = if evidence.len() == 1 {
+                let term = *evidence.iter().next().unwrap();
+                let weight = term_weights
+                    .iter()
+                    .find(|(t, _)| t == term)
+                    .map(|(_, w)| *w)
+                    .unwrap_or(0.0);
+                Some((weight, idfs.get(term).copied().unwrap_or(0.0)))
+            } else {
+                None
             };
+            let lexical_admitted = if include_superseded {
+                !evidence.is_empty() || entity
+            } else {
+                raw >= matcher::MIN_MATCH_SCORE
+                    && matcher::lexical_gate(evidence.len(), entity, bigram, single, lexical)
+            };
+            if !lexical_admitted && !semantic_admitted {
+                continue;
+            }
+            let semantic = cosine
+                .map(|c| matcher::semantic_bonus(c, SEMANTIC_THRESHOLD))
+                .unwrap_or(0.0);
+            let age_days = ((now - cand.recorded_at).max(0) as f64) / 86_400_000.0;
+            let mut score = (matcher::lexical_rank_score(raw) + semantic)
+                * matcher::recency_weight(age_days)
+                * matcher::usage_weight(cand.usage, cand.opened)
+                * matcher::trust_weight(cand.trust)
+                * matcher::confidence_weight(cand.confidence);
+            if cand.status == "superseded" {
+                score *= 0.85;
+            }
+            if let (Some(current), Some(doc_session)) = (session, cand.session.as_deref()) {
+                if current == doc_session {
+                    score *= matcher::SAME_SESSION_BOOST;
+                }
+            }
+            hits.push(MatchHit {
+                id: cand.id,
+                kind: cand.display_kind,
+                text: cand.text,
+                scope: cand.scope,
+                status: cand.status,
+                score,
+                source: cand.source,
+                session: cand.session,
+                cosine,
+                lexical_score: raw,
+                recorded_at: cand.recorded_at,
+            });
         }
+
         // Annotate undetermined among claim hits.
         let mut claims: Vec<Claim> = hits
             .iter()
-            .filter(|h| !h.kind.starts_with("note:"))
-            .map(|h| Claim {
-                id: h.id.clone(), kind: h.kind.clone(), key: None, text: h.text.clone(),
-                scope: h.scope.clone(), source: h.source.clone(), session: None,
-                confidence: 0.0, trust: 0, status: h.status.clone(), supersedes: None,
-                superseded_by: None, valid_from: None, recorded_at: 0, usage: 0,
+            .filter(|h| !h.kind.starts_with("note:") && h.kind != "episode")
+            .filter_map(|h| {
+                self.claims_where("WHERE id=?1", params![h.id])
+                    .into_iter()
+                    .next()
             })
             .collect();
-        // Need real keys for undetermined check: reload by id.
-        for cl in claims.iter_mut() {
-            let found = self.claims_where("WHERE id=?1", params![cl.id]);
-            if let Some(real) = found.into_iter().next() {
-                *cl = real;
-            }
-        }
         self.annotate_undetermined(&mut claims);
         let undetermined: HashSet<String> = claims
             .into_iter()
@@ -922,16 +1793,152 @@ impl Engine {
                 hit.status = "undetermined".to_string();
             }
         }
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.recorded_at.cmp(&a.recorded_at))
+                .then(a.id.cmp(&b.id))
+        });
         hits.truncate(limit);
         hits
     }
 
-    fn bump_usage(&self, hits: &[MatchHit]) {
+    fn bump_counters(&self, hits: &[MatchHit], column: &str) {
         let c = self.conn.lock().unwrap();
         for hit in hits {
-            let _ = c.execute("UPDATE claims SET usage=usage+1 WHERE id=?1", params![hit.id]);
+            let table = if hit.kind.starts_with("note:") {
+                "notes"
+            } else if hit.kind == "episode" {
+                "episodes"
+            } else {
+                "claims"
+            };
+            let _ = c.execute(
+                &format!("UPDATE {table} SET {column} = {column} + 1 WHERE id = ?1"),
+                params![hit.id],
+            );
         }
+    }
+
+    // ── vectors ─────────────────────────────────────────────────────
+
+    /// Embed and store int8 chunk vectors for one document, replacing
+    /// any previous vectors for it. Embedding happens outside the lock;
+    /// embedder failure leaves the row lexical-only until backfill.
+    fn index_doc(&self, kind: &str, id: &str, chunk_texts: &[String]) {
+        let mut vectors: Vec<Vec<f32>> = Vec::new();
+        for text in chunk_texts {
+            if let Ok(v) = self.embedder.embed(text) {
+                vectors.push(v.iter().map(|x| *x as f32).collect());
+            }
+        }
+        if !vectors.is_empty() {
+            self.store_vectors(kind, id, &vectors);
+        }
+    }
+
+    fn store_vectors(&self, kind: &str, id: &str, vectors: &[Vec<f32>]) {
+        let model = self.embedder.model_id();
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "DELETE FROM engine_vectors WHERE kind=?1 AND id=?2 AND model=?3",
+            params![kind, id, model],
+        );
+        for (chunk, vector) in vectors.iter().enumerate() {
+            let (q, scale) = quantize_i8(vector);
+            let mut blob = Vec::with_capacity(4 + q.len());
+            blob.extend_from_slice(&scale.to_le_bytes());
+            blob.extend(q.iter().map(|v| *v as u8));
+            let _ = c.execute(
+                "INSERT OR REPLACE INTO engine_vectors(kind,id,chunk,model,dims,vector)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![kind, id, chunk as i64, model, vector.len() as i64, blob],
+            );
+        }
+    }
+
+    /// Backfill missing vectors across all scopes (maintenance, no
+    /// ranking): bounded, newest first. Returns rows embedded.
+    fn backfill_vectors(&self, cap: usize) -> usize {
+        let model = self.embedder.model_id();
+        let missing = {
+            let c = self.conn.lock().unwrap();
+            // All scopes: pass every scope present by querying without a
+            // scope filter through a sentinel visible list built from
+            // the tables themselves.
+            let mut scopes: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT DISTINCT scope FROM claims
+                 UNION SELECT DISTINCT scope FROM notes
+                 UNION SELECT DISTINCT scope FROM episodes",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    scopes = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+            if scopes.is_empty() {
+                return 0;
+            }
+            missing_vector_candidates(&c, &scopes, true, &model, cap)
+        };
+        let mut done = 0;
+        for cand in missing {
+            let before = cand.chunk_texts();
+            self.index_doc(&cand.kind, &cand.id, &before);
+            done += 1;
+        }
+        done
+    }
+
+    // ── episodes ────────────────────────────────────────────────────
+
+    /// Store an episode (session summary plus raw tail) in a scope and
+    /// index it for hybrid match/recall. Episodes written through the
+    /// store API land in the same table with owner scope.
+    pub fn insert_episode(
+        &self,
+        summary: &str,
+        raw: &str,
+        scope: &str,
+        session: Option<&str>,
+        importance: f64,
+        recorded_at: Option<i64>,
+    ) -> String {
+        let scope = normalize_scope(scope);
+        let recorded_at = recorded_at.unwrap_or_else(now_ms);
+        let id = fnv64(&format!(
+            "episode|{scope}|{}|{recorded_at}|{}",
+            session.unwrap_or_default(),
+            normalize_text(summary)
+        ));
+        {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "INSERT OR REPLACE INTO episodes(id, at, summary, raw, importance, scope, session, recorded_at)
+                 VALUES(?1, '', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, summary, raw, importance.clamp(0.0, 1.0), scope, session, recorded_at],
+            );
+            let _ = c.execute("DELETE FROM episodes_fts WHERE id=?1", params![id]);
+            let _ = c.execute(
+                "INSERT INTO episodes_fts(id, summary, raw) VALUES(?1,?2,?3)",
+                params![id, summary, raw],
+            );
+        }
+        let cand = episode_candidate(
+            id.clone(),
+            summary.to_string(),
+            raw.to_string(),
+            scope,
+            importance,
+            0,
+            0,
+            recorded_at,
+            String::new(),
+            session.map(|s| s.to_string()),
+        );
+        self.index_doc("episode", &id, &cand.chunk_texts());
+        id
     }
 
     // ── notes ───────────────────────────────────────────────────────
@@ -939,14 +1946,29 @@ impl Engine {
     pub fn upsert_note(&self, kind: &str, name: &str, scope: &str, body: &str, source: &str) -> String {
         let scope = normalize_scope(scope);
         let id = fnv64(&format!("note|{kind}|{name}|{scope}"));
-        let c = self.conn.lock().unwrap();
-        let _ = c.execute(
-            "INSERT INTO notes(id,kind,name,scope,body,source,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(kind,name,scope) DO UPDATE SET body=?5, source=?6, updated_at=?7",
-            params![id, kind, name, scope, body, source, now_ms()],
+        let updated_at = now_ms();
+        {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "INSERT INTO notes(id,kind,name,scope,body,source,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(kind,name,scope) DO UPDATE SET body=?5, source=?6, updated_at=?7",
+                params![id, kind, name, scope, body, source, updated_at],
+            );
+            let _ = c.execute("DELETE FROM notes_fts WHERE id=?1", params![id]);
+            let _ = c.execute("INSERT INTO notes_fts(id,name,body) VALUES(?1,?2,?3)", params![id, name, body]);
+        }
+        let cand = note_candidate(
+            id.clone(),
+            kind.to_string(),
+            name.to_string(),
+            body.to_string(),
+            scope,
+            source.to_string(),
+            0,
+            0,
+            updated_at,
         );
-        let _ = c.execute("DELETE FROM notes_fts WHERE id=?1", params![id]);
-        let _ = c.execute("INSERT INTO notes_fts(id,name,body) VALUES(?1,?2,?3)", params![id, name, body]);
+        self.index_doc("note", &id, &cand.chunk_texts());
         id
     }
 
@@ -1027,6 +2049,28 @@ impl Engine {
     /// Hash-gated: unchanged content is a no-op. Otherwise regenerate
     /// bond cores, prune FTS orphans, collapse exact duplicates.
     pub fn consolidate(&self) -> Value {
+        // Vector maintenance first: prune orphans and stale-model rows,
+        // backfill missing chunk vectors (bounded). This runs even on
+        // a hash-gated no-op, because legacy rows can lack vectors
+        // while claim/note content is unchanged.
+        let pruned_vectors = {
+            let c = self.conn.lock().unwrap();
+            let model = self.embedder.model_id();
+            let mut pruned = 0usize;
+            for sql in [
+                "DELETE FROM engine_vectors WHERE kind='claim' AND id NOT IN (SELECT id FROM claims WHERE status IN ('active','superseded'))",
+                "DELETE FROM engine_vectors WHERE kind='note' AND id NOT IN (SELECT id FROM notes)",
+                "DELETE FROM engine_vectors WHERE kind='episode' AND id NOT IN (SELECT id FROM episodes)",
+                "DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes)",
+            ] {
+                pruned += c.execute(sql, []).unwrap_or(0);
+            }
+            pruned += c
+                .execute("DELETE FROM engine_vectors WHERE model <> ?1", params![model])
+                .unwrap_or(0);
+            pruned
+        };
+        let backfilled = self.backfill_vectors(128);
         let hash = self.content_hash();
         let last: String = {
             let c = self.conn.lock().unwrap();
@@ -1034,7 +2078,7 @@ impl Engine {
                 .unwrap_or_default()
         };
         if hash == last {
-            return json!({ "changed": false, "hash": hash });
+            return json!({ "changed": false, "hash": hash, "backfilled": backfilled, "pruned_vectors": pruned_vectors });
         }
         let mut deduped = 0usize;
         {
@@ -1085,7 +2129,7 @@ impl Engine {
                 params![new_hash],
             );
         }
-        json!({ "changed": true, "hash": new_hash, "deduped": deduped, "scopes": scopes })
+        json!({ "changed": true, "hash": new_hash, "deduped": deduped, "scopes": scopes, "backfilled": backfilled, "pruned_vectors": pruned_vectors })
     }
 
     // ── import / export ─────────────────────────────────────────────
@@ -1180,7 +2224,13 @@ impl Engine {
                 if status == "forgotten" || status == "superseded" {
                     let c = self.conn.lock().unwrap();
                     let _ = c.execute("UPDATE claims SET status=?1 WHERE id=?2", params![status, id]);
-                    let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+                    if status == "forgotten" {
+                        let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+                        let _ = c.execute(
+                            "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
+                            params![id],
+                        );
+                    }
                 }
             }
         }
@@ -1251,6 +2301,9 @@ impl Engine {
             "claims_active": count("SELECT COUNT(*) FROM claims WHERE status='active'"),
             "claims_by_scope_status": by_scope,
             "notes": count("SELECT COUNT(*) FROM notes"),
+            "episodes": count("SELECT COUNT(*) FROM episodes"),
+            "vectors": count("SELECT COUNT(*) FROM engine_vectors"),
+            "vector_docs": count("SELECT COUNT(DISTINCT kind || ':' || id) FROM engine_vectors"),
             "bond_scopes": count("SELECT COUNT(*) FROM bond_docs"),
             "db_path": self.path,
             "protocol": PROTOCOL_VERSION,
@@ -1281,7 +2334,10 @@ impl Engine {
             "cache_size": cache_kb,
             "protocol": PROTOCOL_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
-            "embedder": crate::embedder::TernlightEmbedder::new().model_id(),
+            "embedder": self.embedder.model_id(),
+            "semantic_threshold": SEMANTIC_THRESHOLD,
+            "vectors": c.query_row("SELECT COUNT(*) FROM engine_vectors", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+            "episodes": c.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
             "tiers": [tier_budget("small"), tier_budget("standard"), tier_budget("large")],
         })
     }

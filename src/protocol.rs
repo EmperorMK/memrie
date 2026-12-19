@@ -15,7 +15,7 @@ use crate::engine::{tier_budget, ClaimInput, Engine, PROTOCOL_VERSION};
 
 pub const METHODS: &[&str] = &[
     "hello", "harvest", "claim", "bond", "bond_manual", "match", "hot_delta",
-    "forget", "recall", "consolidate", "note", "note_page", "notes",
+    "forget", "recall", "consolidate", "note", "note_page", "notes", "episode",
     "import", "export", "stats", "doctor",
 ];
 
@@ -89,7 +89,13 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
             engine.set_bond_manual(scope_of(p), s(p, "text"));
             Ok(json!({ "ok": true, "scope": scope_of(p) }))
         }
-        "match" => Ok(engine.match_query(s(p, "query"), scope_of(p), tier_of(p), &shown_of(p))),
+        "match" => Ok(engine.match_query_ctx(
+            s(p, "query"),
+            scope_of(p),
+            tier_of(p),
+            &shown_of(p),
+            p.get("session").and_then(|v| v.as_str()),
+        )),
         "hot_delta" => Ok(engine.hot_delta(
             scope_of(p),
             p.get("since").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -124,6 +130,25 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
             Ok(engine.note_page(kind, s(p, "name"), scope_of(p)))
         }
         "notes" => Ok(engine.list_notes(scope_of(p))),
+        "episode" => {
+            let summary = s(p, "summary");
+            let raw = {
+                let r = s(p, "raw");
+                if r.is_empty() { s(p, "text") } else { r }
+            };
+            if summary.is_empty() && raw.is_empty() {
+                return Err("episode: summary or raw is required".into());
+            }
+            let id = engine.insert_episode(
+                summary,
+                raw,
+                scope_of(p),
+                p.get("session").and_then(|v| v.as_str()),
+                p.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.5),
+                p.get("recorded_at").and_then(|v| v.as_i64()),
+            );
+            Ok(json!({ "id": id }))
+        }
         "import" => engine.import_path(s(p, "path"), scope_of(p)),
         "export" => engine.export_path(s(p, "path"), scope_of(p)),
         "stats" => Ok(engine.stats()),
