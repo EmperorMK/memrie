@@ -137,7 +137,7 @@ fn route(
     body: &Value,
 ) -> Result<Value, (u16, String)> {
     match (method, path) {
-        ("GET", "/") => Ok(json!({ "name": "Memrie", "version": "0.3.0", "status": "online" })),
+        ("GET", "/") => Ok(json!({ "name": "Memrie", "version": crate::mcp::VERSION, "status": "online" })),
         ("POST", "/context/build") => {
             let input: BuildInput =
                 serde_json::from_value(body.clone()).map_err(|e| (400u16, e.to_string()))?;

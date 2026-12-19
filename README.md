@@ -1,6 +1,6 @@
 # memrie
 
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](https://github.com/EmperorMK/memrie)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/EmperorMK/memrie)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 
@@ -18,7 +18,7 @@ Install the prebuilt binary (Linux amd64 and arm64):
 The installer reads `releases/latest`, downloads the build for your
 platform, verifies its sha256 against the release manifest, and installs to
 `~/.local/bin/memrie`. Pin a version with
-`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.3.0`, or pass
+`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.4.0`, or pass
 `--no-modify-path` to leave your shell profile alone. There is no macOS
 build yet.
 
@@ -27,11 +27,12 @@ Or build from source (bundled SQLite needs a C compiler for the build):
     cargo build --release
 
 A real session. The search query shares no substring with the stored fact;
-recall is SQLite FTS5 with porter stemming and BM25 ranking, so
-"preference" matches "prefers":
+recall fuses SQLite FTS5 BM25 with local semantic vectors, so
+"preference" matches "prefers" and paraphrases with no shared words
+still land:
 
     $ memrie --version
-    0.3.0
+    0.4.0
     $ memrie memory semantic --add "User prefers direct answers"
     {
       "id": "1ddc313c3588ccf9"
@@ -116,16 +117,25 @@ facts and FTS recall are unchanged and carry no conflict semantics.
 - **Memory tiers**: working (RAM, token-bounded), episodic (SQLite,
   importance eviction, oldest episodes compressed into a summary episode
   when over capacity), semantic (SQLite, deduped facts, pins)
-- **Recall**: FTS5 full-text index over facts and episodes, porter stemming,
-  BM25 ranking with small pin, recall-count, importance and recency boosts.
-  Queries are sanitized into ORed terms, so natural questions work and FTS5
-  operator characters in user input cannot break the query. Databases from
-  earlier versions open as-is and are backfilled into the index on open.
+- **Recall**: hybrid over facts and episodes. FTS5 full-text index with
+  porter stemming and BM25 magnitude fused with semantic cosine, small
+  pin, recall-count and importance boosts. Exact names stay precise,
+  zero-overlap paraphrase surfaces through the vector leg. Queries are
+  sanitized into ORed terms, so FTS5 operator characters in user input
+  cannot break the query. Databases from earlier versions open as-is,
+  FTS backfills on open, vectors backfill lazily on first recall.
 - **Embedding cache**: similarity-gated query and answer cache (threshold
-  0.92, 7-day TTL evicted on lookup and store, per-day hit and miss stats)
-- **Embedders**: local hashed bag-of-words (384d), Google
-  `gemini-embedding-001`, OpenAI `text-embedding-3-small`, or any
-  OpenAI-compatible endpoint
+  0.85, 7-day TTL evicted on lookup and store, per-day hit and miss
+  stats). Rows are stamped with the embedding model, so vectors from
+  another space, including pre-0.4.0 hashed rows, never compare.
+- **Embedders**: local Ternlight mini by default (384d, vendored in
+  `vendor/ternlight`, MIT, offline, English-focused, 128-token input
+  with chunk pooling for longer text), Google `gemini-embedding-001`,
+  OpenAI `text-embedding-3-small`, or any OpenAI-compatible endpoint.
+  On the 20-query paraphrase bench in `examples/embed_bench.rs`,
+  hybrid recall@1 is 18/20 against 7/20 for the retired hashed
+  bag-of-words embedder, at about 9 ms per embed and 23 MB peak RSS
+  on this VM with a generic CPU build.
 - **Context builder**: budgeted packing of memory, docs, tools and history
   (4-char token estimate, 3000-token AGENTS.md cap)
 - **CLI**: `extract` / `build` / `cache` / `memory` / `fact` / `serve` / `mcp`
@@ -166,7 +176,7 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 ## Environment
 
 - `MEMRIE_DB`: SQLite path (default `./memrie.db`)
-- `MEMRIE_EMBEDDER`: `local` | `google` | `openai`
+- `MEMRIE_EMBEDDER`: `local` (Ternlight mini) | `google` | `openai`
 - `GOOGLE_API_KEY`, `GOOGLE_EMBED_MODEL`
 - `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL_EMBED`
 - extract: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`
@@ -175,6 +185,8 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex. Dedup is by normalized text, so the same fact
   added twice bumps its recall count instead of duplicating.
-- `serve` health reports the binary version (`0.3.0`).
-- Rust rewrite of `memrie-cli` 0.2.x, same SQLite schema, existing
-  `memrie.db` files open as-is.
+- `serve` health reports the binary version (`0.4.0`).
+- Rust rewrite of `memrie-cli` 0.2.x. Existing `memrie.db` files open
+  as-is: the embeddings table and cache model stamp are additive, and
+  stored vectors are stamped by model so swapping embedders rebuilds
+  the index instead of mixing spaces.

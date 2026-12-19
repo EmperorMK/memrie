@@ -1,4 +1,4 @@
-// Provider-agnostic embedder: local hash fallback, Google, OpenAI
+// Provider-agnostic embedder: local Ternlight mini, Google, OpenAI
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -6,57 +6,79 @@ use std::sync::Arc;
 pub trait Embedder: Send + Sync {
     fn embed(&self, text: &str) -> Result<Vec<f64>, String>;
     fn dims(&self) -> usize;
-}
-
-/// Simple local embedder for zero-infra use: hashed bag-of-words -> 384 dims.
-/// Same algorithm as the TS version so cached embeddings stay comparable.
-pub struct LocalEmbedder {
-    d: usize,
-}
-
-impl LocalEmbedder {
-    pub fn new() -> Self {
-        LocalEmbedder { d: 384 }
+    /// Stable identity of the embedding space. Stored vectors are stamped
+    /// with it and never compared across different ids, so swapping models
+    /// rebuilds the index instead of silently mixing spaces.
+    fn model_id(&self) -> String {
+        "unknown".to_string()
     }
 }
 
-impl Default for LocalEmbedder {
+/// Local semantic embedder: Ternlight mini, vendored in vendor/ternlight.
+/// 384 dims, offline, no API key, English-focused, 128-token input.
+/// Longer text is chunked and mean-pooled so episodes and notes are not
+/// silently truncated to their first 128 tokens.
+pub struct TernlightEmbedder;
+
+impl TernlightEmbedder {
+    pub fn new() -> Self {
+        TernlightEmbedder
+    }
+}
+
+impl Default for TernlightEmbedder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Embedder for LocalEmbedder {
+/// Split text into overlapping word windows that fit the 128-token input.
+/// BERT wordpieces run longer than words, so 80 words stays safely inside.
+fn chunks(text: &str) -> Vec<String> {
+    const WORDS: usize = 80;
+    const STEP: usize = 64;
+    const MAX_CHUNKS: usize = 16;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= WORDS {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < words.len() && out.len() < MAX_CHUNKS {
+        let end = (start + WORDS).min(words.len());
+        out.push(words[start..end].join(" "));
+        if end == words.len() {
+            break;
+        }
+        start += STEP;
+    }
+    out
+}
+
+impl Embedder for TernlightEmbedder {
     fn dims(&self) -> usize {
-        self.d
+        384
+    }
+
+    fn model_id(&self) -> String {
+        "ternlight-mini-int4-v1".to_string()
     }
 
     fn embed(&self, text: &str) -> Result<Vec<f64>, String> {
-        let mut vec = vec![0.0f64; self.d];
-        let mut tok = String::new();
-        let flush = |tok: &mut String, vec: &mut Vec<f64>| {
-            if tok.is_empty() {
-                return;
+        let parts = chunks(text);
+        let mut acc = vec![0.0f64; 384];
+        for part in &parts {
+            let v = tern_engine::embed(part);
+            if v.len() != 384 {
+                return Err(format!("ternlight: expected 384 dims, got {}", v.len()));
             }
-            let mut h: u32 = 0;
-            for ch in tok.chars() {
-                h = h.wrapping_mul(31).wrapping_add(ch as u32);
-            }
-            let idx = (h as usize) % self.d;
-            vec[idx] += 1.0;
-            tok.clear();
-        };
-        for ch in text.to_lowercase().chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                tok.push(ch);
-            } else {
-                flush(&mut tok, &mut vec);
+            for (a, x) in acc.iter_mut().zip(v.iter()) {
+                *a += *x as f64;
             }
         }
-        flush(&mut tok, &mut vec);
-        let norm = vec.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let norm = acc.iter().map(|v| v * v).sum::<f64>().sqrt();
         let norm = if norm == 0.0 { 1.0 } else { norm };
-        Ok(vec.iter().map(|v| v / norm).collect())
+        Ok(acc.iter().map(|v| v / norm).collect())
     }
 }
 
@@ -74,12 +96,24 @@ impl GoogleEmbedder {
         if model == "gemini-embedding-1" {
             model = "gemini-embedding-001".to_string();
         }
-        let d = if model.contains("gemini-embedding") { 3072 } else { 768 };
-        GoogleEmbedder { api_key, model, d: AtomicUsize::new(d) }
+        let d = if model.contains("gemini-embedding") {
+            3072
+        } else {
+            768
+        };
+        GoogleEmbedder {
+            api_key,
+            model,
+            d: AtomicUsize::new(d),
+        }
     }
 }
 
 impl Embedder for GoogleEmbedder {
+    fn model_id(&self) -> String {
+        format!("google:{}", self.model)
+    }
+
     fn dims(&self) -> usize {
         self.d.load(Ordering::Relaxed)
     }
@@ -97,15 +131,14 @@ impl Embedder for GoogleEmbedder {
             .set("Content-Type", "application/json")
             .send_json(body)
             .map_err(|e| format!("Google embed: {}", e))?;
-        let data: serde_json::Value = resp.into_json().map_err(|e| format!("Google embed parse: {}", e))?;
+        let data: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("Google embed parse: {}", e))?;
         let values = data
             .pointer("/embedding/values")
             .and_then(|v| v.as_array())
             .ok_or_else(|| "Google embed: no values".to_string())?;
-        let vec: Vec<f64> = values
-            .iter()
-            .filter_map(|v| v.as_f64())
-            .collect();
+        let vec: Vec<f64> = values.iter().filter_map(|v| v.as_f64()).collect();
         if vec.is_empty() {
             return Err("Google embed: no values".to_string());
         }
@@ -136,6 +169,10 @@ impl OpenAIEmbedder {
 }
 
 impl Embedder for OpenAIEmbedder {
+    fn model_id(&self) -> String {
+        format!("openai:{}:{}", self.base_url, self.model)
+    }
+
     fn dims(&self) -> usize {
         self.d.load(Ordering::Relaxed)
     }
@@ -148,7 +185,9 @@ impl Embedder for OpenAIEmbedder {
             .set("Authorization", &format!("Bearer {}", self.api_key))
             .send_json(body)
             .map_err(|e| format!("OpenAI embed: {}", e))?;
-        let data: serde_json::Value = resp.into_json().map_err(|e| format!("OpenAI embed parse: {}", e))?;
+        let data: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("OpenAI embed parse: {}", e))?;
         let arr = data
             .pointer("/data/0/embedding")
             .and_then(|v| v.as_array())
@@ -165,13 +204,18 @@ impl Embedder for OpenAIEmbedder {
 }
 
 pub fn create_embedder() -> Arc<dyn Embedder> {
-    let kind = std::env::var("MEMRIE_EMBEDDER").unwrap_or_else(|_| "local".to_string()).to_lowercase();
+    let kind = std::env::var("MEMRIE_EMBEDDER")
+        .unwrap_or_else(|_| "local".to_string())
+        .to_lowercase();
     match kind.as_str() {
         "google" => {
             if let Ok(key) = std::env::var("GOOGLE_API_KEY") {
-                return Arc::new(GoogleEmbedder::new(key, std::env::var("GOOGLE_EMBED_MODEL").ok()));
+                return Arc::new(GoogleEmbedder::new(
+                    key,
+                    std::env::var("GOOGLE_EMBED_MODEL").ok(),
+                ));
             }
-            Arc::new(LocalEmbedder::new())
+            Arc::new(TernlightEmbedder::new())
         }
         "openai" => {
             if let Ok(key) = std::env::var("OPENAI_API_KEY") {
@@ -181,9 +225,9 @@ pub fn create_embedder() -> Arc<dyn Embedder> {
                     std::env::var("OPENAI_MODEL_EMBED").ok(),
                 ));
             }
-            Arc::new(LocalEmbedder::new())
+            Arc::new(TernlightEmbedder::new())
         }
-        _ => Arc::new(LocalEmbedder::new()),
+        _ => Arc::new(TernlightEmbedder::new()),
     }
 }
 

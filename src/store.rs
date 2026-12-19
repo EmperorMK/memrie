@@ -34,6 +34,7 @@ pub struct CacheRow {
     pub query: String,
     pub answer: String,
     pub embedding: String, // JSON array as stored
+    pub model: String,     // embedding space the vector belongs to
     pub hits: i64,
     #[serde(rename = "createdAt")]
     pub created_at: String,
@@ -69,18 +70,36 @@ pub trait Store: Send + Sync {
     fn episodic_delete(&self, ids: &[String]);
     fn episodic_evict(&self, max: i64);
     fn episodic_recent(&self, limit: usize) -> Vec<EpisodeRow>;
-    fn episodic_search(&self, q: &str, limit: usize) -> Vec<EpisodeRow>;
+    /// FTS candidates with raw bm25 score (lower is better).
+    fn episodic_fts(&self, q: &str, limit: usize) -> Vec<(EpisodeRow, f64)>;
+    /// Rows eligible for vector scanning, newest first.
+    fn episodic_rows(&self, limit: usize) -> Vec<EpisodeRow>;
     // semantic
     fn semantic_find_normalized(&self, norm: &str) -> Option<String>;
     fn semantic_bump_recall(&self, id: &str);
     fn semantic_insert(&self, id: &str, text: &str, source: &str, created_at: &str);
-    fn semantic_recall(&self, q: &str, limit: usize) -> Vec<FactRow>;
+    /// FTS candidates with raw bm25 score (lower is better).
+    fn semantic_fts(&self, q: &str, limit: usize) -> Vec<(FactRow, f64)>;
+    /// Rows eligible for vector scanning, pinned and recalled first.
+    fn semantic_rows(&self, limit: usize) -> Vec<FactRow>;
+    fn semantic_bump_recalls(&self, ids: &[String]);
     fn semantic_all(&self, limit: usize) -> Vec<FactRow>;
     fn semantic_pin(&self, id: &str, pinned: i64);
     fn semantic_unpinned_count(&self) -> i64;
     fn semantic_evict(&self, keep: i64);
     // embedding cache
-    fn cache_insert(&self, id: &str, query: &str, answer: &str, embedding_json: &str, now: &str);
+    fn cache_insert(
+        &self,
+        id: &str,
+        query: &str,
+        answer: &str,
+        embedding_json: &str,
+        model: &str,
+        now: &str,
+    );
+    // stored vectors for semantic retrieval, stamped by embedding model
+    fn embedding_put(&self, kind: &str, id: &str, model: &str, vector: &[f32]);
+    fn embeddings(&self, kind: &str, model: &str) -> Vec<(String, Vec<f32>)>;
     fn cache_all(&self) -> Vec<CacheRow>;
     fn cache_update_hit(&self, id: &str, now: &str);
     fn cache_stats_bump(&self, day: &str, hit: bool);
@@ -143,6 +162,14 @@ impl SqliteStore {
             );
             CREATE INDEX IF NOT EXISTS keyed_facts_scope_key
                 ON keyed_facts(scope, key);
+            CREATE TABLE IF NOT EXISTS embeddings (
+                kind TEXT NOT NULL,
+                id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                PRIMARY KEY (kind, id, model)
+            );
             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
                 id UNINDEXED, text, tokenize='porter unicode61'
             );
@@ -163,6 +190,23 @@ impl SqliteStore {
                  SELECT id, summary, raw FROM episodes
                  WHERE id NOT IN (SELECT id FROM episodes_fts);
              DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes);",
+        );
+        // Additive migration: cache rows written before model stamping
+        // carry hashed bag-of-words vectors. Stamp them legacy so lookup
+        // never compares them against a semantic query vector.
+        let has_model: bool = conn
+            .prepare("SELECT COUNT(*) FROM pragma_table_info('cache') WHERE name = 'model'")
+            .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_model {
+            let _ = conn.execute_batch(
+                "ALTER TABLE cache ADD COLUMN model TEXT NOT NULL DEFAULT 'legacy-hash';",
+            );
+        }
+        let _ = conn.execute_batch(
+            "DELETE FROM embeddings WHERE kind = 'fact' AND id NOT IN (SELECT id FROM facts);
+             DELETE FROM embeddings WHERE kind = 'episode' AND id NOT IN (SELECT id FROM episodes);",
         );
         SqliteStore {
             conn: Mutex::new(conn),
@@ -223,19 +267,6 @@ pub fn fts_query(q: &str) -> Option<String> {
     )
 }
 
-/// Escape a literal substring for a LIKE ... ESCAPE '\\' fallback.
-fn like_pattern(q: &str) -> String {
-    let mut out = String::from("%");
-    for ch in q.trim().chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
-}
-
 impl Store for SqliteStore {
     fn episodic_count(&self) -> i64 {
         let c = self.conn.lock().unwrap();
@@ -281,6 +312,10 @@ impl Store for SqliteStore {
         for id in ids {
             let _ = c.execute("DELETE FROM episodes WHERE id = ?", [id]);
             let _ = c.execute("DELETE FROM episodes_fts WHERE id = ?", [id]);
+            let _ = c.execute(
+                "DELETE FROM embeddings WHERE kind = 'episode' AND id = ?",
+                [id],
+            );
         }
     }
 
@@ -299,6 +334,10 @@ impl Store for SqliteStore {
         );
         let _ = c.execute(
             "DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes)",
+            [],
+        );
+        let _ = c.execute(
+            "DELETE FROM embeddings WHERE kind = 'episode' AND id NOT IN (SELECT id FROM episodes)",
             [],
         );
     }
@@ -324,59 +363,41 @@ impl Store for SqliteStore {
         rows.filter_map(|r| r.ok()).collect()
     }
 
-    fn episodic_search(&self, q: &str, limit: usize) -> Vec<EpisodeRow> {
+    fn episodic_fts(&self, q: &str, limit: usize) -> Vec<(EpisodeRow, f64)> {
         let c = self.conn.lock().unwrap();
-        if let Some(match_q) = fts_query(q) {
-            // BM25 over summary (weighted higher) and raw, with small
-            // importance and recency boosts that cannot dominate relevance.
-            let sql = "SELECT e.id, e.at, e.summary, e.raw, e.importance
-                       FROM episodes_fts f JOIN episodes e ON e.id = f.id
-                       WHERE episodes_fts MATCH ?1
-                       ORDER BY (bm25(episodes_fts, 0.0, 2.0, 1.0)
-                                 - e.importance * 0.3
-                                 - CASE WHEN julianday('now') - julianday(e.at) < 30
-                                        THEN (30 - (julianday('now') - julianday(e.at))) * 0.005
-                                        ELSE 0 END) ASC
-                       LIMIT ?2";
-            if let Ok(mut stmt) = c.prepare(sql) {
-                let rows: Vec<EpisodeRow> = stmt
-                    .query_map(rusqlite::params![match_q, limit as i64], |r| {
-                        Ok(EpisodeRow {
-                            id: r.get(0)?,
-                            at: r.get(1)?,
-                            summary: r.get(2)?,
-                            raw: r.get(3)?,
-                            importance: r.get(4)?,
-                        })
-                    })
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default();
-                if !rows.is_empty() {
-                    return rows;
-                }
-            }
-        }
-        // Fallback for empty, symbol-only, or no-FTS-hit queries.
-        let like = like_pattern(q);
-        let mut stmt = c
-            .prepare(
-                "SELECT id, at, summary, raw, importance FROM episodes
-                 WHERE summary LIKE ?1 ESCAPE '\\' OR raw LIKE ?1 ESCAPE '\\'
-                 ORDER BY at DESC LIMIT ?2",
-            )
-            .unwrap();
-        let rows = stmt
-            .query_map(rusqlite::params![like, limit as i64], |r| {
-                Ok(EpisodeRow {
+        let Some(match_q) = fts_query(q) else {
+            return Vec::new();
+        };
+        // BM25 over summary (weighted higher) and raw. Importance and
+        // recency boosts are applied by the hybrid ranker, not here, so
+        // the score stays comparable across candidate sources.
+        let sql = "SELECT e.id, e.at, e.summary, e.raw, e.importance,
+                          bm25(episodes_fts, 0.0, 2.0, 1.0)
+                   FROM episodes_fts f JOIN episodes e ON e.id = f.id
+                   WHERE episodes_fts MATCH ?1
+                   ORDER BY bm25(episodes_fts, 0.0, 2.0, 1.0) ASC
+                   LIMIT ?2";
+        let Ok(mut stmt) = c.prepare(sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(rusqlite::params![match_q, limit as i64], |r| {
+            Ok((
+                EpisodeRow {
                     id: r.get(0)?,
                     at: r.get(1)?,
                     summary: r.get(2)?,
                     raw: r.get(3)?,
                     importance: r.get(4)?,
-                })
-            })
-            .unwrap();
-        rows.filter_map(|r| r.ok()).collect()
+                },
+                r.get::<_, f64>(5)?,
+            ))
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    fn episodic_rows(&self, limit: usize) -> Vec<EpisodeRow> {
+        self.episodic_recent(limit)
     }
 
     fn semantic_find_normalized(&self, norm: &str) -> Option<String> {
@@ -409,69 +430,49 @@ impl Store for SqliteStore {
         );
     }
 
-    fn semantic_recall(&self, q: &str, limit: usize) -> Vec<FactRow> {
+    fn semantic_fts(&self, q: &str, limit: usize) -> Vec<(FactRow, f64)> {
         let c = self.conn.lock().unwrap();
-        let mut rows: Vec<FactRow> = Vec::new();
-        if let Some(match_q) = fts_query(q) {
-            // BM25 relevance first. Pin and recall_count are small boosts
-            // only, so a frequently recalled or pinned weak match cannot
-            // outrank a strongly relevant fact.
-            let sql = "SELECT f.id, f.text, f.source, f.created_at, f.recall_count, f.pinned
-                       FROM facts_fts ft JOIN facts f ON f.id = ft.id
-                       WHERE facts_fts MATCH ?1
-                       ORDER BY (bm25(facts_fts)
-                                 - f.pinned * 0.5
-                                 - MIN(f.recall_count, 10) * 0.02) ASC
-                       LIMIT ?2";
-            if let Ok(mut stmt) = c.prepare(sql) {
-                rows = stmt
-                    .query_map(rusqlite::params![match_q, limit as i64], |r| {
-                        Ok(FactRow {
-                            id: r.get(0)?,
-                            text: r.get(1)?,
-                            source: r.get(2)?,
-                            created_at: r.get(3)?,
-                            recall_count: r.get(4)?,
-                            pinned: r.get(5)?,
-                        })
-                    })
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default();
-            }
-        }
-        if rows.is_empty() {
-            // Fallback for empty, symbol-only, or no-FTS-hit queries.
-            let like = like_pattern(q);
-            if let Ok(mut stmt) = c.prepare(
-                "SELECT id, text, source, created_at, recall_count, pinned FROM facts
-                 WHERE text LIKE ?1 ESCAPE '\\'
-                 ORDER BY pinned DESC, recall_count DESC LIMIT ?2",
-            ) {
-                rows = stmt
-                    .query_map(rusqlite::params![like, limit as i64], |r| {
-                        Ok(FactRow {
-                            id: r.get(0)?,
-                            text: r.get(1)?,
-                            source: r.get(2)?,
-                            created_at: r.get(3)?,
-                            recall_count: r.get(4)?,
-                            pinned: r.get(5)?,
-                        })
-                    })
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default();
-            }
-        }
-        for row in &rows {
+        let Some(match_q) = fts_query(q) else {
+            return Vec::new();
+        };
+        let sql = "SELECT f.id, f.text, f.source, f.created_at, f.recall_count, f.pinned,
+                          bm25(facts_fts)
+                   FROM facts_fts ft JOIN facts f ON f.id = ft.id
+                   WHERE facts_fts MATCH ?1
+                   ORDER BY bm25(facts_fts) ASC
+                   LIMIT ?2";
+        let Ok(mut stmt) = c.prepare(sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(rusqlite::params![match_q, limit as i64], |r| {
+            Ok((
+                FactRow {
+                    id: r.get(0)?,
+                    text: r.get(1)?,
+                    source: r.get(2)?,
+                    created_at: r.get(3)?,
+                    recall_count: r.get(4)?,
+                    pinned: r.get(5)?,
+                },
+                r.get::<_, f64>(6)?,
+            ))
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    fn semantic_rows(&self, limit: usize) -> Vec<FactRow> {
+        self.semantic_all(limit)
+    }
+
+    fn semantic_bump_recalls(&self, ids: &[String]) {
+        let c = self.conn.lock().unwrap();
+        for id in ids {
             let _ = c.execute(
                 "UPDATE facts SET recall_count = recall_count + 1 WHERE id = ?",
-                [&row.id],
+                [id],
             );
         }
-        for row in &mut rows {
-            row.recall_count += 1;
-        }
-        rows
     }
 
     fn semantic_all(&self, limit: usize) -> Vec<FactRow> {
@@ -531,20 +532,76 @@ impl Store for SqliteStore {
             "DELETE FROM facts_fts WHERE id NOT IN (SELECT id FROM facts)",
             [],
         );
+        let _ = c.execute(
+            "DELETE FROM embeddings WHERE kind = 'fact' AND id NOT IN (SELECT id FROM facts)",
+            [],
+        );
     }
 
-    fn cache_insert(&self, id: &str, query: &str, answer: &str, embedding_json: &str, now: &str) {
+    fn cache_insert(
+        &self,
+        id: &str,
+        query: &str,
+        answer: &str,
+        embedding_json: &str,
+        model: &str,
+        now: &str,
+    ) {
         let c = self.conn.lock().unwrap();
         let _ = c.execute(
-            "INSERT OR REPLACE INTO cache(id, query, answer, embedding, hits, created_at, last_hit) VALUES(?,?,?,?,0,?,?)",
-            rusqlite::params![id, query, answer, embedding_json, now, now],
+            "INSERT OR REPLACE INTO cache(id, query, answer, embedding, model, hits, created_at, last_hit) VALUES(?,?,?,?,?,0,?,?)",
+            rusqlite::params![id, query, answer, embedding_json, model, now, now],
         );
+    }
+
+    fn embedding_put(&self, kind: &str, id: &str, model: &str, vector: &[f32]) {
+        let c = self.conn.lock().unwrap();
+        let mut blob = Vec::with_capacity(vector.len() * 4);
+        for v in vector {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO embeddings(kind, id, model, dims, vector) VALUES(?,?,?,?,?)",
+            rusqlite::params![kind, id, model, vector.len() as i64, blob],
+        );
+    }
+
+    fn embeddings(&self, kind: &str, model: &str) -> Vec<(String, Vec<f32>)> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut stmt) =
+            c.prepare("SELECT id, dims, vector FROM embeddings WHERE kind = ?1 AND model = ?2")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(rusqlite::params![kind, model], |r| {
+            let id: String = r.get(0)?;
+            let dims: i64 = r.get(1)?;
+            let blob: Vec<u8> = r.get(2)?;
+            Ok((id, dims, blob))
+        });
+        let Ok(rows) = rows else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok())
+            .filter_map(|(id, dims, blob)| {
+                if dims <= 0 || blob.len() != dims as usize * 4 {
+                    return None;
+                }
+                let vec: Vec<f32> = blob
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                Some((id, vec))
+            })
+            .collect()
     }
 
     fn cache_all(&self) -> Vec<CacheRow> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c
-            .prepare("SELECT id, query, answer, embedding, hits, created_at, last_hit FROM cache")
+            .prepare(
+                "SELECT id, query, answer, embedding, hits, created_at, last_hit, model FROM cache",
+            )
             .unwrap();
         let rows = stmt
             .query_map([], |r| {
@@ -556,6 +613,7 @@ impl Store for SqliteStore {
                     hits: r.get(4)?,
                     created_at: r.get(5)?,
                     last_hit: r.get(6)?,
+                    model: r.get(7)?,
                 })
             })
             .unwrap();

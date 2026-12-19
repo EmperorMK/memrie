@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use memrie::cache::EmbeddingCache;
-use memrie::embedder::LocalEmbedder;
+use memrie::embedder::TernlightEmbedder;
 use memrie::mem::episodic::EpisodicMemory;
 use memrie::mem::semantic::SemanticMemory;
 use memrie::store::{SqliteStore, Store};
@@ -25,7 +25,7 @@ fn temp_db(name: &str) -> PathBuf {
 }
 
 fn semantic(path: &PathBuf) -> SemanticMemory {
-    SemanticMemory::new(Arc::new(SqliteStore::new(path.to_str().unwrap())))
+    SemanticMemory::with_local(Arc::new(SqliteStore::new(path.to_str().unwrap())))
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn ranking_puts_relevant_first() {
 fn episodic_search_by_meaning_words() {
     let path = temp_db("episodic");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
-    let mem = EpisodicMemory::new(store);
+    let mem = EpisodicMemory::with_local(store);
     mem.add(
         "raw log: deployment to production failed on the migration step",
         "Production deployment failed during migration",
@@ -95,11 +95,11 @@ fn pre_fts_database_backfills_on_open() {
         .unwrap();
     }
     let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
-    let facts = SemanticMemory::new(store.clone());
+    let facts = SemanticMemory::with_local(store.clone());
     let hits = facts.recall("communication style preference", 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, "old1");
-    let episodes = EpisodicMemory::new(store);
+    let episodes = EpisodicMemory::with_local(store);
     let hits = episodes.search("deploy failure", 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, "old2");
@@ -127,8 +127,14 @@ fn pin_boosts_but_does_not_dominate() {
     let hits = mem.recall("alpha", 5);
     assert_eq!(hits[0].id, pinned, "pinned fact should win a near tie");
     // A strongly relevant unpinned fact still beats a pinned weak match.
-    mem.add("deployment deployment deployment checklist for production", "test");
-    let weak = mem.add("deployment mentioned once among many unrelated words here", "test");
+    mem.add(
+        "deployment deployment deployment checklist for production",
+        "test",
+    );
+    let weak = mem.add(
+        "deployment mentioned once among many unrelated words here",
+        "test",
+    );
     mem.pin(&weak, 1);
     let hits = mem.recall("deployment checklist production", 5);
     assert!(hits[0].text.contains("checklist"));
@@ -139,17 +145,14 @@ fn pin_boosts_but_does_not_dominate() {
 fn cache_ttl_expires_old_entries() {
     let path = temp_db("ttl");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
-    let cache = EmbeddingCache::new(store, Arc::new(LocalEmbedder::new()));
+    let cache = EmbeddingCache::new(store, Arc::new(TernlightEmbedder::new()));
     cache.store("how to debounce", "use setTimeout").unwrap();
     assert!(cache.lookup("how to debounce", None).hit);
     // Backdate the entry past the 7-day TTL, then lookup must miss and evict.
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute(
-            "UPDATE cache SET last_hit = '2020-01-01T00:00:00.000Z'",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE cache SET last_hit = '2020-01-01T00:00:00.000Z'", [])
+            .unwrap();
     }
     assert!(!cache.lookup("how to debounce", None).hit);
     assert_eq!(cache.stats()["totalEntries"], 0);
@@ -184,7 +187,7 @@ fn hostile_queries_do_not_error() {
 fn episodic_compression_wired_over_capacity() {
     let path = temp_db("compress");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
-    let mut mem = EpisodicMemory::new(store);
+    let mut mem = EpisodicMemory::with_local(store);
     mem.max_episodes = 12;
     for i in 0..13 {
         mem.add(
@@ -200,5 +203,100 @@ fn episodic_compression_wired_over_capacity() {
         "oldest episodes should be compressed, got: {:?}",
         recent.iter().map(|e| &e.summary).collect::<Vec<_>>()
     );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn zero_overlap_paraphrase_recalls_by_meaning() {
+    let path = temp_db("semantic-paraphrase");
+    let mem = semantic(&path);
+    mem.add(
+        "User prefers dark mode interface and blue accent colour",
+        "test",
+    );
+    mem.add("Refund policy: money returned within fourteen days", "test");
+    mem.add(
+        "Database migration to Postgres planned for the billing service",
+        "test",
+    );
+    // No meaningful shared words with the target fact: FTS scores it zero,
+    // the vector leg has to carry it.
+    let hits = mem.recall("how do I get my cash back", 3);
+    assert!(!hits.is_empty(), "paraphrase must recall something");
+    assert!(
+        hits[0].text.contains("Refund"),
+        "expected refund fact first, got {:?}",
+        hits.iter().map(|h| &h.text).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn zero_overlap_episode_search_by_meaning() {
+    let path = temp_db("episode-paraphrase");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
+    let mem = EpisodicMemory::with_local(store);
+    mem.add(
+        "raw: password reset flow broken, login fails after email link",
+        "Password reset broken",
+        0.9,
+    );
+    mem.add("raw: lunch order placed for the team", "Lunch ordered", 0.1);
+    let hits = mem.search("cannot sign in, credential recovery fails", 3);
+    assert!(!hits.is_empty());
+    assert!(
+        hits[0].summary.contains("Password"),
+        "got {:?}",
+        hits[0].summary
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn vectors_backfill_for_pre_vector_database() {
+    let path = temp_db("vector-backfill");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE facts (id TEXT PRIMARY KEY, text TEXT NOT NULL,
+                source TEXT NOT NULL, created_at TEXT NOT NULL,
+                recall_count INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0);
+             INSERT INTO facts VALUES('old1','Refund policy: money returned within fourteen days','cli','2026-11-18T00:00:00.000Z',1,0);",
+        )
+        .unwrap();
+    }
+    let mem = semantic(&path);
+    let hits = mem.recall("how do I get my cash back", 3);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "old1");
+    // Vector persisted under the ternlight model stamp.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let (model, dims): (String, i64) = conn
+        .query_row(
+            "SELECT model, dims FROM embeddings WHERE id = 'old1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(model, "ternlight-mini-int4-v1");
+    assert_eq!(dims, 384);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn legacy_hashed_cache_rows_never_hit() {
+    let path = temp_db("legacy-cache");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
+    let cache = EmbeddingCache::new(store, Arc::new(TernlightEmbedder::new()));
+    cache.store("how to debounce", "use setTimeout").unwrap();
+    assert!(cache.lookup("how to debounce", None).hit);
+    // Restamp the row as a legacy hashed vector: same query must now miss
+    // rather than compare across embedding spaces.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("UPDATE cache SET model = 'legacy-hash'", [])
+            .unwrap();
+    }
+    assert!(!cache.lookup("how to debounce", None).hit);
     let _ = std::fs::remove_file(&path);
 }

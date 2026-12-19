@@ -36,8 +36,8 @@ impl Memrie {
     pub fn new(store: Arc<dyn Store>, embedder: Arc<dyn Embedder>) -> Self {
         Memrie {
             working: Mutex::new(WorkingMemory::new(6000)),
-            episodic: EpisodicMemory::new(store.clone()),
-            semantic: SemanticMemory::new(store.clone()),
+            episodic: EpisodicMemory::new(store.clone(), embedder.clone()),
+            semantic: SemanticMemory::new(store.clone(), embedder.clone()),
             keyed: KeyedMemory::new(store.clone()),
             cache: EmbeddingCache::new(store, embedder),
         }

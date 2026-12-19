@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::context::BuildInput;
 use crate::Memrie;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn tools_json() -> Value {
     json!({

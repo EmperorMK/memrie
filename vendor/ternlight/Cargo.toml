@@ -1,0 +1,24 @@
+[package]
+name = "tern-engine"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/soycaporal/ternlight"
+description = "Vendored Ternlight mini inference engine (native build, int4 embeddings)"
+
+[lib]
+crate-type = ["rlib"]
+
+# Embedding-format features, mutually exclusive, enforced in src/lib.rs.
+# Memrie ships emb_int4 (the Ternlight mini model in assets/model.bin).
+[features]
+default = ["emb_int4"]
+emb_fp32 = []
+emb_int8 = []
+emb_ternary = []
+emb_int4 = []
+
+[dependencies]
+tokenizers = { version = "0.19", default-features = false, features = ["unstable_wasm", "fancy-regex"] }
+sha2 = { version = "0.10", default-features = false }
+libm = { version = "0.2", default-features = false }

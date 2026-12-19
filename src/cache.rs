@@ -8,7 +8,10 @@ use crate::embedder::{cosine, Embedder};
 use crate::store::{CacheRow, StatsDay, Store};
 use crate::util::{fnv64, iso_days_ago, now_iso, today};
 
-pub const SIMILARITY_THRESHOLD: f64 = 0.92;
+/// Semantic queries paraphrase each other well below identity, so the
+/// gate sits under the old hashed-vector 0.92: near-duplicate meaning
+/// hits, merely topical queries miss.
+pub const SIMILARITY_THRESHOLD: f64 = 0.85;
 pub const DEFAULT_TTL_DAYS: f64 = 7.0;
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,12 +52,24 @@ impl EmbeddingCache {
         let threshold = threshold.unwrap_or(SIMILARITY_THRESHOLD);
         let q_emb = match self.embedder.embed(query) {
             Ok(v) => v,
-            Err(e) => return LookupResult { hit: false, entry: None, score: Some(-1.0) }.with_err(e),
+            Err(e) => {
+                return LookupResult {
+                    hit: false,
+                    entry: None,
+                    score: Some(-1.0),
+                }
+                .with_err(e)
+            }
         };
         let rows = self.store.cache_all();
         let mut best: Option<&CacheRow> = None;
         let mut best_score = -1.0f64;
         for r in &rows {
+            // Vectors from another embedding space (including legacy
+            // hashed rows) are never compared against this query.
+            if r.model != self.embedder.model_id() {
+                continue;
+            }
             let emb: Vec<f64> = match serde_json::from_str(&r.embedding) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -91,7 +106,11 @@ impl EmbeddingCache {
             }
         }
         self.store.cache_stats_bump(&day, false);
-        LookupResult { hit: false, entry: None, score: Some(best_score) }
+        LookupResult {
+            hit: false,
+            entry: None,
+            score: Some(best_score),
+        }
     }
 
     pub fn store(&self, query: &str, answer: &str) -> Result<CacheEntry, String> {
@@ -100,7 +119,14 @@ impl EmbeddingCache {
         let id = fnv64(&format!("{}{}", query, answer));
         let now = now_iso();
         let emb_json = serde_json::to_string(&emb).unwrap_or_else(|_| "[]".to_string());
-        self.store.cache_insert(&id, query, answer, &emb_json, &now);
+        self.store.cache_insert(
+            &id,
+            query,
+            answer,
+            &emb_json,
+            &self.embedder.model_id(),
+            &now,
+        );
         Ok(CacheEntry {
             id,
             query: query.to_string(),
