@@ -12,6 +12,7 @@ ureq = { version = "2", features = ["json"] }
 tern-engine = { path = "vendor/ternlight" }
 
 [dev-dependencies]
+tern-engine = { path = "vendor/ternlight" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]

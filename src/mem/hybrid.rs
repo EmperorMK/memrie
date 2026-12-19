@@ -4,11 +4,11 @@
 // admitted by an FTS hit or by cosine at or above the semantic threshold,
 // then both signals rank it. Embedder failure degrades to FTS only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::embedder::Embedder;
-use crate::store::Store;
+use crate::store::{quantize_i8, Store};
 
 /// Cosine floor for semantic admission. Below this a vector neighbour is
 /// topical noise, not a memory of the thing asked about.
@@ -46,29 +46,48 @@ pub fn admitted(fts_bm25: Option<f64>, cosine: Option<f64>) -> bool {
     fts_bm25.is_some() || cosine.map(|c| c >= SEMANTIC_THRESHOLD).unwrap_or(false)
 }
 
-/// Stored vectors for a kind under the embedder's model, backfilling any
-/// missing rows by embedding their text once and persisting the vector.
-/// This is the migration path for databases written before vectors, and
-/// for rows written while a different embedder was configured.
-pub fn ensure_vectors(
+/// Cosines for items against the query vector, streaming stored int8
+/// vectors row by row. Only the id->cosine map is kept; vectors are
+/// never all materialized (2000 fp32 vectors cost about 3 MB heap,
+/// measured 2026-12-19). Missing vectors are backfilled once and
+/// persisted, the migration path for pre-vector databases.
+pub fn cosines(
     store: &Arc<dyn Store>,
     embedder: &Arc<dyn Embedder>,
     kind: &str,
-    items: &[(String, String)],
-) -> HashMap<String, Vec<f32>> {
+    items: &[(&str, &str)],
+    qvec: Option<&[f32]>,
+) -> HashMap<String, f64> {
     let model = embedder.model_id();
-    let mut map: HashMap<String, Vec<f32>> = store.embeddings(kind, &model).into_iter().collect();
+    let wanted: HashSet<&str> = items.iter().map(|(id, _)| *id).collect();
+    let q_quant = qvec.map(|q| quantize_i8(q));
+    let mut out: HashMap<String, f64> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    store.embeddings_scan(kind, &model, &mut |id, q, scale| {
+        if !wanted.contains(id) {
+            return;
+        }
+        seen.insert(id.to_string());
+        if let Some((qq, qscale)) = &q_quant {
+            if qq.len() == q.len() {
+                let dot: i32 = qq.iter().zip(q.iter()).map(|(a, b)| *a as i32 * *b as i32).sum();
+                out.insert(id.to_string(), dot as f64 * *qscale as f64 * scale as f64);
+            }
+        }
+    });
     for (id, text) in items {
-        if map.contains_key(id) {
+        if seen.contains(*id) {
             continue;
         }
         if let Ok(v) = embedder.embed(text) {
             let v32: Vec<f32> = v.iter().map(|x| *x as f32).collect();
             store.embedding_put(kind, id, &model, &v32);
-            map.insert(id.clone(), v32);
+            if let Some(q) = qvec {
+                out.insert(id.to_string(), cosine_f32(q, &v32));
+            }
         }
     }
-    map
+    out
 }
 
 /// Embed one new row at write time so recall never pays backfill for it.

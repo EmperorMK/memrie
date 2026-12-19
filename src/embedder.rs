@@ -32,22 +32,37 @@ impl Default for TernlightEmbedder {
     }
 }
 
-/// Split text into overlapping word windows that fit the 128-token input.
-/// BERT wordpieces run longer than words, so 80 words stays safely inside.
-fn chunks(text: &str) -> Vec<String> {
+/// Overlapping word windows that fit the 128-token input, as byte
+/// slices of the original text (no joined-string allocations).
+/// BERT wordpieces run longer than words, so 80 words stays inside.
+fn chunks(text: &str) -> Vec<&str> {
     const WORDS: usize = 80;
     const STEP: usize = 64;
     const MAX_CHUNKS: usize = 16;
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.len() <= WORDS {
-        return vec![text.to_string()];
+    let mut starts: Vec<usize> = Vec::new();
+    let mut in_word = false;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            starts.push(i);
+            in_word = true;
+        }
+    }
+    if starts.len() <= WORDS {
+        return vec![text];
     }
     let mut out = Vec::new();
     let mut start = 0;
-    while start < words.len() && out.len() < MAX_CHUNKS {
-        let end = (start + WORDS).min(words.len());
-        out.push(words[start..end].join(" "));
-        if end == words.len() {
+    while start < starts.len() && out.len() < MAX_CHUNKS {
+        let end_word = (start + WORDS).min(starts.len());
+        let end = if end_word == starts.len() {
+            text.len()
+        } else {
+            starts[end_word]
+        };
+        out.push(text[starts[start]..end].trim_end());
+        if end_word == starts.len() {
             break;
         }
         start += STEP;
@@ -66,19 +81,19 @@ impl Embedder for TernlightEmbedder {
 
     fn embed(&self, text: &str) -> Result<Vec<f64>, String> {
         let parts = chunks(text);
-        let mut acc = vec![0.0f64; 384];
+        let mut acc = [0.0f32; 384];
         for part in &parts {
             let v = tern_engine::embed(part);
             if v.len() != 384 {
                 return Err(format!("ternlight: expected 384 dims, got {}", v.len()));
             }
             for (a, x) in acc.iter_mut().zip(v.iter()) {
-                *a += *x as f64;
+                *a += *x;
             }
         }
-        let norm = acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let norm = acc.iter().map(|v| v * v).sum::<f32>().sqrt();
         let norm = if norm == 0.0 { 1.0 } else { norm };
-        Ok(acc.iter().map(|v| v / norm).collect())
+        Ok(acc.iter().map(|v| (*v / norm) as f64).collect())
     }
 }
 

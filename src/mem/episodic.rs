@@ -99,20 +99,22 @@ impl EpisodicMemory {
             .episodic_fts(query, limit.saturating_mul(4).max(limit));
         let fts_score: HashMap<String, f64> =
             fts.into_iter().map(|(row, bm25)| (row.id, bm25)).collect();
-        let items: Vec<(String, String)> = rows
+        let texts: Vec<String> = rows
             .iter()
-            .map(|r| (r.id.clone(), format!("{} {}", r.summary, r.raw)))
+            .map(|r| format!("{} {}", r.summary, r.raw))
             .collect();
-        let vectors = hybrid::ensure_vectors(&self.store, &self.embedder, "episode", &items);
+        let items: Vec<(&str, &str)> = rows
+            .iter()
+            .zip(texts.iter())
+            .map(|(r, t)| (r.id.as_str(), t.as_str()))
+            .collect();
         let qvec = hybrid::query_vector(&self.embedder, query);
+        let cosines = hybrid::cosines(&self.store, &self.embedder, "episode", &items, qvec.as_deref());
 
         let mut scored: Vec<(f64, EpisodeRow)> = Vec::new();
         for row in rows {
             let rank = fts_score.get(&row.id).copied();
-            let cosine = match (&qvec, vectors.get(&row.id)) {
-                (Some(q), Some(v)) => Some(hybrid::cosine_f32(q, v)),
-                _ => None,
-            };
+            let cosine = cosines.get(&row.id).copied();
             if !hybrid::admitted(rank, cosine) {
                 continue;
             }

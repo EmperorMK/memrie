@@ -134,16 +134,49 @@ facts and FTS recall are unchanged and carry no conflict semantics.
   OpenAI `text-embedding-3-small`, or any OpenAI-compatible endpoint.
   On the 20-query paraphrase bench in `examples/embed_bench.rs`,
   hybrid recall@1 is 18/20 against 7/20 for the retired hashed
-  bag-of-words embedder, at about 9 ms per embed and 23 MB peak RSS
-  on this VM with a generic CPU build.
+  bag-of-words embedder. Peak RSS on the bench is about 10 MB
+  (22.5 MB before the memory pass: compact native WordPiece tokenizer
+  instead of the HuggingFace runtime, packed ternary weights with a
+  reusable unpack arena, active-token scratch buffers, int8 stored
+  vectors streamed during recall, bounded SQLite page cache).
 - **Context builder**: budgeted packing of memory, docs, tools and history
   (4-char token estimate, 3000-token AGENTS.md cap)
-- **CLI**: `extract` / `build` / `cache` / `memory` / `fact` / `serve` / `mcp`
+- **CLI**: `extract` / `build` / `cache` / `memory` / `fact` / `serve` / `mcp` / `engine`
 - **MCP server**: stdio JSON-RPC 2.0, 11 tools
 - **HTTP sidecar**: local JSON endpoints on 127.0.0.1
 
 Storage sits behind one trait (`src/store.rs`), so SQLite is the default
 today and an alternative store can slot in without touching the tiers.
+
+## Memory engine sidecar
+
+`memrie engine --db ./memrie.db` runs a stdio JSON-lines protocol
+(one request and one response per line, id-correlated, no HTTP port)
+for harnesses that want Memrie as their memory engine:
+
+    {"id":1,"method":"hello"}
+    {"id":2,"method":"harvest","params":{"session":"s1","scope":"owner","summary":"## Memory Harvest\n- rule: never push without approval\n"}}
+    {"id":3,"method":"bond","params":{"scope":"owner","tier":"small"}}
+    {"id":4,"method":"match","params":{"query":"push approval","scope":"group:42","tier":"standard","shown":[]}}
+
+Methods: `hello`, `harvest`, `claim`, `bond`, `bond_manual`, `match`,
+`hot_delta`, `forget`, `recall`, `consolidate`, `note`, `note_page`,
+`notes`, `import`, `export`, `stats`, `doctor`. Protocol version is
+in the `hello` result.
+
+Typed claims (rule, correction, decision, preference, fact,
+constraint) carry provenance, trust, confidence, and supersession;
+conflicting maximal keyed claims read as undetermined, never as a
+settled winner. Privacy scopes are strict: `owner` sees owner and
+shared, `group:<id>` sees that group and shared, `shared` sees shared
+only, and the scope filter runs in SQL before ranking or limits, so
+owner facts cannot leak into a group context or the reverse. The bond
+is a deterministic generated core sliced by tier budget
+(small/standard/large) with manual text preserved outside the
+generated markers. Hot delta returns hard claims recorded after a
+watermark. Consolidation is hash-gated and idempotent. Import and
+export round-trip claims JSONL, bond markdown, and notes
+(topics/people/groups) trees.
 
 ## Usage
 
@@ -160,6 +193,7 @@ today and an alternative store can slot in without touching the tiers.
     memrie fact history --key user.city
     memrie serve --port 3000                        # HTTP sidecar
     memrie mcp                                      # MCP over stdio
+    memrie engine --db ./memrie.db                  # memory engine sidecar (stdio JSON-lines)
 
 ## MCP config
 

@@ -2,6 +2,8 @@ pub mod cache;
 pub mod cli;
 pub mod context;
 pub mod embedder;
+pub mod engine;
+pub mod protocol;
 pub mod extract;
 pub mod keyed;
 pub mod mcp;
@@ -30,6 +32,9 @@ pub struct Memrie {
     pub semantic: SemanticMemory,
     pub keyed: KeyedMemory,
     pub cache: EmbeddingCache,
+    /// Memory engine core (claims/bond/scopes). Present when opened
+    /// from a database path; None for in-memory test construction.
+    pub engine: Option<Arc<engine::Engine>>,
 }
 
 impl Memrie {
@@ -40,12 +45,15 @@ impl Memrie {
             semantic: SemanticMemory::new(store.clone(), embedder.clone()),
             keyed: KeyedMemory::new(store.clone()),
             cache: EmbeddingCache::new(store, embedder),
+            engine: None,
         }
     }
 
     pub fn from_db(db_path: &str) -> Self {
         let store: Arc<dyn Store> = Arc::new(store::SqliteStore::new(db_path));
-        Memrie::new(store, embedder::create_embedder())
+        let mut memrie = Memrie::new(store, embedder::create_embedder());
+        memrie.engine = engine::Engine::open(db_path).ok().map(Arc::new);
+        memrie
     }
 
     pub fn build_context(&self, input: &BuildInput) -> ContextPacket {

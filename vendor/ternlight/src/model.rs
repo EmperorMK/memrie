@@ -1,21 +1,16 @@
-//! `.bin` parsing → `WeightLayout` + `RuntimeWeights`, both precomputed once via `OnceLock`.
+//! `.bin` parsing → `WeightLayout`, precomputed once via `OnceLock`.
 //!
 //! The model bytes are embedded into the WASM at compile time. At engine init we:
 //!   1. Verify trailing SHA256
 //!   2. Parse the header
 //!   3. Walk the wire format to compute byte offsets (`WeightLayout`)
-//!   4. Pre-decode the small fp32 sections (LN params, scales, biases, projection)
-//!      into typed `Vec<f32>` (`RuntimeWeights`) so the hot path can use them
-//!      without re-parsing bytes on every query.
-//!   5. Pre-unpack the BitLinear ternary weights from 2-bit packed → `i8` so
-//!      the matmul inner loop is branchless (see [Phase A3] in
-//!      `docs/tern-runtime-perf.md`). +4× memory (~384 KB → ~1.5 MB total for
-//!      our 2-layer config), comfortably L2-resident on all targets.
-//!
-//! The embedding table stays as byte offsets and is read on demand inside
-//! `kernels::embedding_lookup` — too large to keep duplicated alongside the
-//! `include_bytes!` copy, and the lookup itself is essentially a gather, not
-//! a hot inner loop.
+//! Nothing is decoded into heap copies: BitLinear weights stay 2-bit
+//! packed in the embedded bytes and are decoded in the matmul inner
+//! loop, fp32 sections (LN, scales, biases, projection, embedding
+//! scales) are read in place by offset. The pre-unpacked i8 copy cost
+//! about 1.5 MB heap plus 0.5 MB of duplicated fp32 sections; measured
+//! model load was +7.7 MB RSS on top of the tokenizer (2026-12-19).
+//! Embedded rodata pages are shared and only touched pages count.
 //!
 //! Layout walk mirrors the section order documented in
 //! `docs/tern-inference-engine.md` and produced by `training/pack/pack.py`.
@@ -87,67 +82,16 @@ pub struct WeightLayout {
 
 // ── Pre-decoded fp32 sections (the small stuff used in the hot path) ────────
 
-/// Pre-decoded per-layer weights and biases.
-///
-/// fp32 sections (LN params, scales, biases) are small (~10 KB per layer).
-/// BitLinear weights are pre-unpacked from 2-bit packed → `i8 {-1, 0, +1}`
-/// once at engine init (Phase A3). Per-layer i8 weight totals for our config:
-/// `wq + wk + wv + wout = 4 × 64 KB = 256 KB`, plus `fc1 + fc2 = 512 KB`,
-/// for ~768 KB per layer × 2 layers ≈ 1.5 MB total — comfortably L2-resident.
-///
-/// Layout convention: `[out_features × in_features]` row-major. Row `j`
-/// occupies indices `j * in_features .. (j+1) * in_features`. Matches the
-/// shape `kernels::bitlinear_forward` expects.
-#[derive(Debug)]
-pub struct LayerWeights {
-    pub ln1_w: Vec<f32>,
-    pub ln1_b: Vec<f32>,
-    pub wq: Vec<i8>, // [d_model × d_model]
-    pub wq_scale: f32,
-    pub wk: Vec<i8>, // [d_model × d_model]
-    pub wk_scale: f32,
-    pub wv: Vec<i8>, // [d_model × d_model]
-    pub wv_scale: f32,
-    pub wout: Vec<i8>, // [d_model × d_model]
-    pub wout_scale: f32,
-    pub wout_bias: Vec<f32>,
-    pub ln2_w: Vec<f32>,
-    pub ln2_b: Vec<f32>,
-    pub fc1: Vec<i8>, // [ffn_dim × d_model]
-    pub fc1_scale: f32,
-    pub fc1_bias: Vec<f32>,
-    pub fc2: Vec<i8>, // [d_model × ffn_dim]
-    pub fc2_scale: f32,
-    pub fc2_bias: Vec<f32>,
-}
-
-/// All pre-decoded weight sections. The embedding table is the only big
-/// section that stays as a byte offset on `LoadedModel::body` — it's an
-/// O(1) gather per token id, not a hot inner loop.
-#[derive(Debug)]
-pub struct RuntimeWeights {
-    /// Per-row scales for the embedding table. Empty for `emb_fp32` builds
-    /// (no scales section in that format).
-    pub embedding_scales: Vec<f32>,
-    pub layers: Vec<LayerWeights>,
-    pub ln_final_w: Vec<f32>,
-    pub ln_final_b: Vec<f32>,
-    /// Output projection weight: `[output_dim × d_model]` row-major fp32.
-    pub projection_w: Vec<f32>,
-    pub projection_b: Vec<f32>,
-}
 
 #[derive(Debug)]
 pub struct LoadedModel {
     pub layout: WeightLayout,
-    pub weights: RuntimeWeights,
     pub body: &'static [u8], // MODEL_BYTES minus the trailing sha256
 }
 
 // ── Lazy init ───────────────────────────────────────────────────────────────
 
-/// Lazy-init: parse header + sha256 verify + compute layout + decode runtime
-/// weights on first access. Panics on any format error — the engine cannot
+/// Lazy-init: parse header + sha256 verify + compute layout on first access. Panics on any format error — the engine cannot
 /// operate with a malformed `.bin`.
 pub fn get() -> &'static LoadedModel {
     MODEL.get_or_init(|| {
@@ -160,12 +104,7 @@ pub fn get() -> &'static LoadedModel {
             format::verify_sha256(MODEL_BYTES).expect("sha256 mismatch — corrupted model.bin");
         let header = format::parse_header(body).expect("invalid .bin header");
         let layout = compute_layout(&header, body);
-        let weights = decode_runtime_weights(&layout, body);
-        LoadedModel {
-            layout,
-            weights,
-            body,
-        }
+        LoadedModel { layout, body }
     })
 }
 
@@ -285,86 +224,6 @@ fn take_bitlinear(
         in_features,
         out_features,
     }
-}
-
-// ── Decode the small fp32 sections once ─────────────────────────────────────
-
-fn decode_runtime_weights(layout: &WeightLayout, body: &[u8]) -> RuntimeWeights {
-    let h = &layout.header;
-    let d_model = h.d_model as usize;
-    let ffn_dim = h.ffn_dim as usize;
-    let output_dim = h.output_dim as usize;
-
-    let embedding_scales = if layout.embedding_scales_bytes == 0 {
-        Vec::new()
-    } else {
-        read_f32_vec(body, layout.embedding_scales_offset, h.vocab_size as usize)
-    };
-
-    let mut layers = Vec::with_capacity(layout.layers.len());
-    for l in &layout.layers {
-        layers.push(LayerWeights {
-            ln1_w: read_f32_vec(body, l.ln1_offset, d_model),
-            ln1_b: read_f32_vec(body, l.ln1_offset + d_model * 4, d_model),
-            wq: unpack_bitlinear(body, &l.w_q),
-            wq_scale: read_f32(body, l.w_q.scale_offset),
-            wk: unpack_bitlinear(body, &l.w_k),
-            wk_scale: read_f32(body, l.w_k.scale_offset),
-            wv: unpack_bitlinear(body, &l.w_v),
-            wv_scale: read_f32(body, l.w_v.scale_offset),
-            wout: unpack_bitlinear(body, &l.w_out),
-            wout_scale: read_f32(body, l.w_out.scale_offset),
-            wout_bias: read_f32_vec(body, l.w_out.bias_offset.expect("W_out has bias"), d_model),
-            ln2_w: read_f32_vec(body, l.ln2_offset, d_model),
-            ln2_b: read_f32_vec(body, l.ln2_offset + d_model * 4, d_model),
-            fc1: unpack_bitlinear(body, &l.fc1),
-            fc1_scale: read_f32(body, l.fc1.scale_offset),
-            fc1_bias: read_f32_vec(body, l.fc1.bias_offset.expect("fc1 has bias"), ffn_dim),
-            fc2: unpack_bitlinear(body, &l.fc2),
-            fc2_scale: read_f32(body, l.fc2.scale_offset),
-            fc2_bias: read_f32_vec(body, l.fc2.bias_offset.expect("fc2 has bias"), d_model),
-        });
-    }
-
-    let ln_final_w = read_f32_vec(body, layout.ln_final_offset, d_model);
-    let ln_final_b = read_f32_vec(body, layout.ln_final_offset + d_model * 4, d_model);
-
-    let projection_w = read_f32_vec(body, layout.projection_weights_offset, output_dim * d_model);
-    let projection_b = read_f32_vec(body, layout.projection_bias_offset, output_dim);
-
-    RuntimeWeights {
-        embedding_scales,
-        layers,
-        ln_final_w,
-        ln_final_b,
-        projection_w,
-        projection_b,
-    }
-}
-
-// ── BitLinear unpack (2-bit packed → `i8 {-1, 0, +1}`) ──────────────────────
-//
-// Codes: 00 = 0, 01 = +1, 10 = -1, 11 = reserved/pad. Lower bits = lower
-// index (matches the packer in `training/pack/pack.py`). Run once at engine
-// init — see [Phase A3] in `docs/tern-runtime-perf.md`.
-
-fn unpack_bitlinear(body: &[u8], layout: &BitLinearLayout) -> Vec<i8> {
-    let packed = &body[layout.weights_offset..layout.weights_offset + layout.weights_bytes];
-    let n_elems = layout.in_features * layout.out_features;
-    let mut out = Vec::with_capacity(n_elems);
-    for &byte in packed {
-        for sub in 0..4 {
-            let code = (byte >> (sub * 2)) & 0b11;
-            out.push(match code {
-                0b00 => 0i8,
-                0b01 => 1i8,
-                0b10 => -1i8,
-                _ => 0i8, // reserved — should not appear in valid `.bin`
-            });
-        }
-    }
-    debug_assert_eq!(out.len(), n_elems);
-    out
 }
 
 // ── Byte → fp32 helpers (little-endian, no alignment assumptions) ───────────

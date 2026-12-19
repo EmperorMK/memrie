@@ -62,6 +62,42 @@ pub struct StatsDay {
     pub misses: i64,
 }
 
+/// Quantize a normalized vector to int8 with one scale. Stored form
+/// is 4 + dims bytes instead of dims*4 (384 dims: 388 B vs 1536 B).
+/// Cosine error at 384 dims is well under the admission threshold
+/// margins measured on the paraphrase bench.
+pub fn quantize_i8(vector: &[f32]) -> (Vec<i8>, f32) {
+    let max_abs = vector.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+    let q = vector
+        .iter()
+        .map(|v| (v / scale).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (q, scale)
+}
+
+/// Decode a stored vector blob: int8 form ([scale f32 LE][i8...]) or
+/// legacy fp32 form (dims*4 bytes) written before quantization.
+pub fn decode_vector_blob(dims: i64, blob: &[u8]) -> Option<(Vec<i8>, f32)> {
+    if dims <= 0 {
+        return None;
+    }
+    let dims = dims as usize;
+    if blob.len() == 4 + dims {
+        let scale = f32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+        let q: Vec<i8> = blob[4..].iter().map(|b| *b as i8).collect();
+        Some((q, scale))
+    } else if blob.len() == dims * 4 {
+        let vec: Vec<f32> = blob
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        Some(quantize_i8(&vec))
+    } else {
+        None
+    }
+}
+
 pub trait Store: Send + Sync {
     // episodic
     fn episodic_count(&self) -> i64;
@@ -100,6 +136,19 @@ pub trait Store: Send + Sync {
     // stored vectors for semantic retrieval, stamped by embedding model
     fn embedding_put(&self, kind: &str, id: &str, model: &str, vector: &[f32]);
     fn embeddings(&self, kind: &str, model: &str) -> Vec<(String, Vec<f32>)>;
+    /// Stream stored vectors one row at a time as int8 + scale, so a
+    /// recall scan never materializes every vector in memory.
+    fn embeddings_scan(
+        &self,
+        kind: &str,
+        model: &str,
+        f: &mut dyn FnMut(&str, &[i8], f32),
+    ) {
+        for (id, vec) in self.embeddings(kind, model) {
+            let (q, scale) = quantize_i8(&vec);
+            f(&id, &q, scale);
+        }
+    }
     fn cache_all(&self) -> Vec<CacheRow>;
     fn cache_update_hit(&self, id: &str, now: &str);
     fn cache_stats_bump(&self, day: &str, hit: bool);
@@ -119,6 +168,16 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn new(path: &str) -> SqliteStore {
         let conn = Connection::open(path).expect("open memrie db");
+        // Bounded memory: 256 KiB page cache (default grows to ~2 MB),
+        // no mmap (mapped pages count toward RSS), WAL single writer.
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-256;
+             PRAGMA mmap_size=0;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA busy_timeout=2000;",
+        );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS episodes (
                 id TEXT PRIMARY KEY,
@@ -556,10 +615,10 @@ impl Store for SqliteStore {
 
     fn embedding_put(&self, kind: &str, id: &str, model: &str, vector: &[f32]) {
         let c = self.conn.lock().unwrap();
-        let mut blob = Vec::with_capacity(vector.len() * 4);
-        for v in vector {
-            blob.extend_from_slice(&v.to_le_bytes());
-        }
+        let (q, scale) = quantize_i8(vector);
+        let mut blob = Vec::with_capacity(4 + q.len());
+        blob.extend_from_slice(&scale.to_le_bytes());
+        blob.extend(q.iter().map(|v| *v as u8));
         let _ = c.execute(
             "INSERT OR REPLACE INTO embeddings(kind, id, model, dims, vector) VALUES(?,?,?,?,?)",
             rusqlite::params![kind, id, model, vector.len() as i64, blob],
@@ -567,33 +626,34 @@ impl Store for SqliteStore {
     }
 
     fn embeddings(&self, kind: &str, model: &str) -> Vec<(String, Vec<f32>)> {
+        let mut out = Vec::new();
+        self.embeddings_scan(kind, model, &mut |id, q, scale| {
+            out.push((
+                id.to_string(),
+                q.iter().map(|v| *v as f32 * scale).collect(),
+            ));
+        });
+        out
+    }
+
+    fn embeddings_scan(&self, kind: &str, model: &str, f: &mut dyn FnMut(&str, &[i8], f32)) {
         let c = self.conn.lock().unwrap();
         let Ok(mut stmt) =
             c.prepare("SELECT id, dims, vector FROM embeddings WHERE kind = ?1 AND model = ?2")
         else {
-            return Vec::new();
+            return;
         };
-        let rows = stmt.query_map(rusqlite::params![kind, model], |r| {
-            let id: String = r.get(0)?;
-            let dims: i64 = r.get(1)?;
-            let blob: Vec<u8> = r.get(2)?;
-            Ok((id, dims, blob))
-        });
-        let Ok(rows) = rows else {
-            return Vec::new();
+        let Ok(mut rows) = stmt.query(rusqlite::params![kind, model]) else {
+            return;
         };
-        rows.filter_map(|r| r.ok())
-            .filter_map(|(id, dims, blob)| {
-                if dims <= 0 || blob.len() != dims as usize * 4 {
-                    return None;
-                }
-                let vec: Vec<f32> = blob
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                Some((id, vec))
-            })
-            .collect()
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(id) = row.get::<_, String>(0) else { continue };
+            let Ok(dims) = row.get::<_, i64>(1) else { continue };
+            let Ok(blob) = row.get::<_, Vec<u8>>(2) else { continue };
+            if let Some((q, scale)) = decode_vector_blob(dims, &blob) {
+                f(&id, &q, scale);
+            }
+        }
     }
 
     fn cache_all(&self) -> Vec<CacheRow> {

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{extract, mcp, serve, Memrie};
+use crate::{engine::Engine, extract, mcp, protocol, serve, Memrie};
 
 fn db_path() -> String {
     std::env::var("MEMRIE_DB").unwrap_or_else(|_| "./memrie.db".to_string())
@@ -23,7 +23,10 @@ fn get_flag(rest: &[String], flag: &str) -> Option<String> {
 
 fn help() {
     println!(
-        "\nMemrie - memory for any agent harness\n\nUsage:\n  memrie <command> [options]\n\nCommands:\n  extract                 Turn conversations into AGENTS.md\n    -m, --memory <file>     Path to AGENTS.md\n    -c, --conversation <file> Path to conversation file\n    -t, --text <text>       Raw conversation text\n    -u, --url <url>         URL to fetch conversation from\n\n  build                   Build packed context within token budget\n    --query <text>          Current query (required)\n    --memory <file>         Path to AGENTS.md\n    --docs <file>           Path to docs JSON [{{content, source, score}}]\n    --tools <file>          Path to tools JSON [{{name, description}}]\n    --budget <json>         Budget JSON e.g. '{{\"total\":8000,\"memory\":3000}}'\n\n  cache                   Embedding cache\n    cache store --query <q> --answer <a>\n    cache lookup --query <q>\n    cache stats\n\n  memory                  Tiered memory\n    memory working [--add <text>] [--list]\n    memory episodic [--add <text>] [--search <q>] [--list]\n    memory semantic [--add <text>] [--search <q>] [--list] [--pin <id>]\n\n  serve                   Start HTTP sidecar\n    --port <port>           Port (default 3000)\n    --db <path>             SQLite path (default ./memrie.db)\n\n  mcp                     Start MCP server (stdio) for Mastra, PydanticAI, etc.\n\n  --help, -h              Show this help\n  --version, -v           Show version\n\nExamples:\n  memrie extract -m ./AGENTS.md -c ./chat.txt\n  memrie build --query \"Where is my order?\" --memory ./AGENTS.md\n  memrie cache store --query \"How to debounce?\" --answer \"Use setTimeout...\"\n  memrie memory semantic --add \"User prefers direct answers\"\n  memrie serve --port 3000\n  memrie mcp"
+        "\nMemrie - memory for any agent harness\n\nUsage:\n  memrie <command> [options]\n\nCommands:\n  extract                 Turn conversations into AGENTS.md\n    -m, --memory <file>     Path to AGENTS.md\n    -c, --conversation <file> Path to conversation file\n    -t, --text <text>       Raw conversation text\n    -u, --url <url>         URL to fetch conversation from\n\n  build                   Build packed context within token budget\n    --query <text>          Current query (required)\n    --memory <file>         Path to AGENTS.md\n    --docs <file>           Path to docs JSON [{{content, source, score}}]\n    --tools <file>          Path to tools JSON [{{name, description}}]\n    --budget <json>         Budget JSON e.g. '{{\"total\":8000,\"memory\":3000}}'\n\n  cache                   Embedding cache\n    cache store --query <q> --answer <a>\n    cache lookup --query <q>\n    cache stats\n\n  memory                  Tiered memory\n    memory working [--add <text>] [--list]\n    memory episodic [--add <text>] [--search <q>] [--list]\n    memory semantic [--add <text>] [--search <q>] [--list] [--pin <id>]\n\n  serve                   Start HTTP sidecar\n    --port <port>           Port (default 3000)\n    --db <path>             SQLite path (default ./memrie.db)\n\n  mcp                     Start MCP server (stdio) for Mastra, PydanticAI, etc.
+
+  engine                  Memory engine sidecar (stdio JSON-lines)
+    --db <path>             SQLite path (default ./memrie.db)\n\n  --help, -h              Show this help\n  --version, -v           Show version\n\nExamples:\n  memrie extract -m ./AGENTS.md -c ./chat.txt\n  memrie build --query \"Where is my order?\" --memory ./AGENTS.md\n  memrie cache store --query \"How to debounce?\" --answer \"Use setTimeout...\"\n  memrie memory semantic --add \"User prefers direct answers\"\n  memrie serve --port 3000\n  memrie mcp"
     );
 }
 
@@ -308,6 +311,16 @@ pub fn main_cli() {
         Some("fact") => run_fact(&rest),
         Some("serve") => run_serve(&rest),
         Some("mcp") => mcp::run(Arc::new(Memrie::from_db(&db_path()))),
+        Some("engine") | Some("sidecar") => {
+            let db = get_flag(&rest, "--db").unwrap_or_else(db_path);
+            match Engine::open(&db) {
+                Ok(engine) => protocol::run(Arc::new(engine)),
+                Err(e) => {
+                    eprintln!("engine: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(other) => {
             eprintln!("Unknown command: {}", other);
             help();

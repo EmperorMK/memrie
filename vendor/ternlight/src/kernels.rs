@@ -29,16 +29,17 @@ const ACTIVATION_RANGE_MAX: f32 = 128.0; // max(|range|) for activation_range = 
 ///
 /// Math reference: `training/pack/unpack.py::bitlinear_forward`.
 ///
-/// Weights are pre-unpacked from 2-bit packed → `i8 {-1, 0, +1}` once at engine
-/// init (see [Phase A3] in `docs/tern-runtime-perf.md`). The inner loop is then
-/// a clean `i8 × i8 → i32` MAC with no per-element branching — both faster on
-/// scalar (no unpredictable branch on the 33%/33%/33% ternary distribution)
-/// and ready for the SIMD lane shape used by Phase B2 (`i16x8_extmul_low_i8x16`).
+/// Weights stay 2-bit packed in embedded rodata. Each matrix is
+/// unpacked once per call into a thread-local scratch arena (largest
+/// matrix 256 KB, reused across matrices and calls) so the inner loop
+/// stays a clean i8 MAC. Keeping every matrix pre-unpacked cost about
+/// 1.5 MB heap; decoding packed codes in the inner loop measured 2x
+/// slower (29 ms vs 15 ms p50, 2026-12-19), so neither extreme ships.
 ///
 /// # Arguments
 /// - `x`:           `[n_rows × in_features]` fp32 input rows
-/// - `w_unpacked`:  `[out_features × in_features]` row-major `i8` ternary weights
-///                  (values in `{-1, 0, +1}`)
+/// - `w_packed`:    `[out_features × in_features/4]` row-major 2-bit packed
+///                  ternary weights (00=0, 01=+1, 10=-1)
 /// - `w_scale`:     fp32 scale from the packer (one per matrix; AbsMedian-derived)
 /// - `bias`:        optional fp32 bias vector of length `out_features`. None for Q/K/V.
 /// - `n_rows`:      number of input rows to process
@@ -47,7 +48,7 @@ const ACTIVATION_RANGE_MAX: f32 = 128.0; // max(|range|) for activation_range = 
 /// - `out`:         `[n_rows × out_features]` output buffer, fp32
 pub fn bitlinear_forward(
     x: &[f32],
-    w_unpacked: &[i8],
+    w_packed: &[u8],
     w_scale: f32,
     bias: Option<&[f32]>,
     n_rows: usize,
@@ -60,12 +61,26 @@ pub fn bitlinear_forward(
     // prefix. We only touch the first n_rows * stride elements either way.
     debug_assert!(x.len() >= n_rows * in_features);
     debug_assert!(out.len() >= n_rows * out_features);
-    debug_assert_eq!(w_unpacked.len(), out_features * in_features);
+    debug_assert_eq!(w_packed.len(), out_features * (in_features / 4));
 
-    // Scratch buffers reused across output features within a row. Per-row
-    // allocations are the v1 trade-off; revisit if per-query latency is tight.
     let mut x_norm = vec![0f32; in_features];
     let mut x_quant = vec![0i8; in_features];
+
+    UNPACK_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let n_elems = out_features * in_features;
+        if scratch.len() < n_elems {
+            scratch.resize(n_elems, 0);
+        }
+        let w_unpacked = &mut scratch[..n_elems];
+        for (chunk, &byte) in w_unpacked.chunks_exact_mut(4).zip(w_packed.iter()) {
+            let lanes = UNPACK_TABLE[byte as usize].to_le_bytes();
+            chunk[0] = lanes[0] as i8;
+            chunk[1] = lanes[1] as i8;
+            chunk[2] = lanes[2] as i8;
+            chunk[3] = lanes[3] as i8;
+        }
+        let w_unpacked: &[i8] = w_unpacked;
 
     for row_idx in 0..n_rows {
         let x_row = &x[row_idx * in_features..(row_idx + 1) * in_features];
@@ -97,7 +112,7 @@ pub fn bitlinear_forward(
 
         for j in 0..out_features {
             let w_row = &w_unpacked[j * in_features..(j + 1) * in_features];
-            let acc = bitlinear_inner_simd(&x_quant, w_row, in_features);
+            let acc = bitlinear_inner(&x_quant, w_row);
             let mut y = acc as f32;
             if let Some(b) = bias {
                 y += b[j];
@@ -105,80 +120,46 @@ pub fn bitlinear_forward(
             out_row[j] = y * rescale;
         }
     }
+    });
 }
 
-// ── SIMD inner dot product (Phase B2) ───────────────────────────────────────
-//
-// `i8 × i8 → i32` dot over `in_features` using WASM 128-bit SIMD. Replaces the
-// scalar inner loop with 16 lanes of i8 multiply-accumulate per iteration:
-//
-//   v128_load                       — load 16 i8 lanes of x_quant and of w_row
-//   i16x8_extmul_low_i8x16          — widening multiply, low 8 lanes  → i16x8
-//   i16x8_extmul_high_i8x16         — widening multiply, high 8 lanes → i16x8
-//   i32x4_extadd_pairwise_i16x8     — pairwise sum i16x8 → i32x4
-//   i32x4_add                       — accumulate
-//
-// Accumulator overflow: max activation magnitude is 128 (post-quant clamp);
-// max in_features in this model is 1024. Worst case |acc| ≤ 128 × 1024 = 131072,
-// well inside i32 range and 24-bit fp32 mantissa range, so `acc as f32` is exact.
-//
-// Required size: `in_features % 16 == 0`. Our model has d_model=256, ffn_dim=1024
-// — both multiples of 16. The scalar tail loop handles any leftover and is dead
-// code at current config but kept for safety against future dim changes.
+// ── Unpack arena + inner dot product ────────────────────────────────
 
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn bitlinear_inner_simd(x_quant: &[i8], w_row: &[i8], in_features: usize) -> i32 {
-    use core::arch::wasm32::*;
+const CODE_TABLE_I8: [i8; 4] = [0, 1, -1, 0];
 
-    debug_assert!(x_quant.len() >= in_features);
-    debug_assert!(w_row.len() >= in_features);
-
-    let mut acc = i32x4_splat(0);
-    let mut i = 0usize;
-
-    while i + 16 <= in_features {
-        // SAFETY: bounds checked above; v128_load reads 16 bytes from an i8
-        // pointer with no alignment requirement on WASM.
-        let x_vec: v128 = unsafe { v128_load(x_quant.as_ptr().add(i) as *const v128) };
-        let w_vec: v128 = unsafe { v128_load(w_row.as_ptr().add(i) as *const v128) };
-
-        let lo = i16x8_extmul_low_i8x16(x_vec, w_vec);
-        let hi = i16x8_extmul_high_i8x16(x_vec, w_vec);
-        acc = i32x4_add(acc, i32x4_extadd_pairwise_i16x8(lo));
-        acc = i32x4_add(acc, i32x4_extadd_pairwise_i16x8(hi));
-        i += 16;
+/// Byte -> four i8 lanes packed in a u32, for fast matrix unpack.
+const UNPACK_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let mut packed = 0u32;
+        let mut sub = 0usize;
+        while sub < 4 {
+            let code = (byte >> (sub * 2)) & 0b11;
+            let value = CODE_TABLE_I8[code] as u8 as u32;
+            packed |= value << (sub * 8);
+            sub += 1;
+        }
+        table[byte] = packed;
+        byte += 1;
     }
+    table
+};
 
-    // Horizontal sum: i32x4 → scalar
-    let mut buf = [0i32; 4];
-    // SAFETY: buf is 4 × 4 = 16 bytes, matching v128 width.
-    unsafe { v128_store(buf.as_mut_ptr() as *mut v128, acc) };
-    let mut total = buf[0] + buf[1] + buf[2] + buf[3];
-
-    // Scalar tail (dead code at current model dims; guards against future shape changes)
-    while i < in_features {
-        total += (x_quant[i] as i32) * (w_row[i] as i32);
-        i += 1;
-    }
-    total
+thread_local! {
+    static UNPACK_SCRATCH: std::cell::RefCell<Vec<i8>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
-// Native fallback so the rlib build (used by future tests) still compiles.
-// Never on the ship path — wasm-pack always emits wasm32, where the SIMD
-// path above is taken.
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn bitlinear_inner_simd(x_quant: &[i8], w_row: &[i8], in_features: usize) -> i32 {
+fn bitlinear_inner(x_quant: &[i8], w_row: &[i8]) -> i32 {
     let mut acc: i32 = 0;
-    for i in 0..in_features {
+    for i in 0..w_row.len() {
         acc += (x_quant[i] as i32) * (w_row[i] as i32);
     }
     acc
 }
 
-/// Parameterless LayerNorm: `(x - mean) / sqrt(var + eps)`, biased variance.
-/// Matches `torch.layer_norm(x, [n])` with default eps=1e-5.
 fn layer_norm_(input: &[f32], output: &mut [f32]) {
     let n = input.len();
     debug_assert!(n > 0);
@@ -232,16 +213,16 @@ pub fn embedding_lookup(
 pub fn embedding_lookup(
     ids: &[u32],
     weights: &[i8], // [vocab_size × d_model] row-major
-    scales: &[f32], // [vocab_size]
+    scales: &[u8], // [vocab_size] fp32 LE bytes, read in place
     d_model: usize,
     out: &mut [f32],
 ) {
     debug_assert_eq!(out.len(), ids.len() * d_model);
-    debug_assert_eq!(weights.len(), scales.len() * d_model);
+    debug_assert_eq!(weights.len(), (scales.len() / 4) * d_model);
     for (i, &id) in ids.iter().enumerate() {
         let id_u = id as usize;
         let row = &weights[id_u * d_model..(id_u + 1) * d_model];
-        let scale = scales[id_u];
+        let scale = crate::model::read_f32(scales, id_u * 4);
         let dst = &mut out[i * d_model..(i + 1) * d_model];
         for k in 0..d_model {
             dst[k] = (row[k] as f32) * scale;
@@ -256,18 +237,18 @@ pub fn embedding_lookup(
 pub fn embedding_lookup(
     ids: &[u32],
     packed: &[u8],  // [vocab_size × (d_model / 4)] row-major
-    scales: &[f32], // [vocab_size]
+    scales: &[u8], // [vocab_size] fp32 LE bytes, read in place
     d_model: usize,
     out: &mut [f32],
 ) {
     debug_assert_eq!(out.len(), ids.len() * d_model);
     debug_assert_eq!(d_model % 4, 0);
     let bytes_per_row = d_model / 4;
-    debug_assert_eq!(packed.len(), scales.len() * bytes_per_row);
+    debug_assert_eq!(packed.len(), (scales.len() / 4) * bytes_per_row);
     for (i, &id) in ids.iter().enumerate() {
         let id_u = id as usize;
         let row = &packed[id_u * bytes_per_row..(id_u + 1) * bytes_per_row];
-        let scale = scales[id_u];
+        let scale = crate::model::read_f32(scales, id_u * 4);
         let dst = &mut out[i * d_model..(i + 1) * d_model];
         for (byte_idx, &byte) in row.iter().enumerate() {
             let base = byte_idx * 4;
@@ -291,18 +272,18 @@ pub fn embedding_lookup(
 pub fn embedding_lookup(
     ids: &[u32],
     packed: &[u8],  // [vocab_size × (d_model / 2)] row-major
-    scales: &[f32], // [vocab_size]
+    scales: &[u8], // [vocab_size] fp32 LE bytes, read in place
     d_model: usize,
     out: &mut [f32],
 ) {
     debug_assert_eq!(out.len(), ids.len() * d_model);
     debug_assert_eq!(d_model % 2, 0);
     let bytes_per_row = d_model / 2;
-    debug_assert_eq!(packed.len(), scales.len() * bytes_per_row);
+    debug_assert_eq!(packed.len(), (scales.len() / 4) * bytes_per_row);
     for (i, &id) in ids.iter().enumerate() {
         let id_u = id as usize;
         let row = &packed[id_u * bytes_per_row..(id_u + 1) * bytes_per_row];
-        let scale = scales[id_u];
+        let scale = crate::model::read_f32(scales, id_u * 4);
         let dst = &mut out[i * d_model..(i + 1) * d_model];
         for (byte_idx, &byte) in row.iter().enumerate() {
             let low_n = (byte & 0x0F) as i8;

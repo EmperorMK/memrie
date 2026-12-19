@@ -33,6 +33,7 @@ compile_error!(
      multiple were enabled. Pick one of: emb_fp32 | emb_int8 | emb_ternary | emb_int4."
 );
 
+pub mod accents;
 pub mod format;
 pub mod inference;
 pub mod kernels;

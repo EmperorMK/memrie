@@ -51,20 +51,17 @@ impl SemanticMemory {
         let fts_score: HashMap<String, f64> =
             fts.into_iter().map(|(row, bm25)| (row.id, bm25)).collect();
 
-        let items: Vec<(String, String)> = rows
+        let items: Vec<(&str, &str)> = rows
             .iter()
-            .map(|r| (r.id.clone(), r.text.clone()))
+            .map(|r| (r.id.as_str(), r.text.as_str()))
             .collect();
-        let vectors = hybrid::ensure_vectors(&self.store, &self.embedder, "fact", &items);
         let qvec = hybrid::query_vector(&self.embedder, query);
+        let cosines = hybrid::cosines(&self.store, &self.embedder, "fact", &items, qvec.as_deref());
 
         let mut scored: Vec<(f64, FactRow)> = Vec::new();
         for row in rows {
             let rank = fts_score.get(&row.id).copied();
-            let cosine = match (&qvec, vectors.get(&row.id)) {
-                (Some(q), Some(v)) => Some(hybrid::cosine_f32(q, v)),
-                _ => None,
-            };
+            let cosine = cosines.get(&row.id).copied();
             if !hybrid::admitted(rank, cosine) {
                 continue;
             }

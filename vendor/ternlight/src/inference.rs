@@ -1,238 +1,168 @@
 //! End-to-end forward pass. Mirrors `training/distill/model.py::StudentEncoder::forward`
 //! and `training/pack/unpack.py::UnpackedModel::forward`.
 //!
-//! Flow:
-//!   tokenize(text)
-//!     → embedding_lookup(input_ids)                                  [T, d_model]
-//!     → for each layer:
-//!         x_norm = parametric_LN(x, ln1_w, ln1_b)
-//!         Q/K/V  = bitlinear_forward(x_norm, …, bias=None)           [T, d_model]
-//!         scaled-dot-product attention (per head) + mask + softmax
-//!         attn_out = bitlinear_forward(out, W_out, …, bias)
-//!         x      = x + attn_out                                       residual
-//!         x_norm = parametric_LN(x, ln2_w, ln2_b)
-//!         h      = bitlinear_forward(x_norm, fc1, …, bias)            [T, ffn_dim]
-//!         h      = GELU(h)
-//!         x      = x + bitlinear_forward(h, fc2, …, bias)             residual
-//!     → final_LN(x, ln_final_w, ln_final_b)                           [T, d_model]
-//!     → mean pool over non-padding positions                          [d_model]
-//!     → fp32 projection (d_model → output_dim)                        [output_dim]
-//!     → L2 normalize                                                  [output_dim]
+//! Flow: tokenize -> embedding lookup -> per layer pre-LN attention +
+//! FFN (BitLinear ternary, weights decoded from 2-bit packed rodata)
+//! -> final LN -> mean pool -> fp32 projection -> L2 normalize.
 //!
-//! Per-call allocations (v1): scratch buffers sized for max seq_len (~2 MB
-//! per query at T=128, d_model=256, ffn_dim=1024). Only the first `n_active`
-//! rows are written/read on any given query — see Phase A1 in
-//! `docs/tern-runtime-perf.md`. Buffer reuse across calls is C1 in the same doc.
+//! Memory: scratch buffers live in a thread-local arena sized to the
+//! active token count, reused across calls. The previous per-call
+//! allocation of nine 128-token buffers cost about 2 MB of touched
+//! heap per embed regardless of input length (2026-12-19 profile).
+
+use std::cell::RefCell;
 
 use crate::kernels;
-use crate::model::{self, LoadedModel};
+use crate::model::{self, BitLinearLayout, LoadedModel};
 use crate::tokenizer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public entry point
-// ─────────────────────────────────────────────────────────────────────────────
+#[derive(Default)]
+struct Scratch {
+    x: Vec<f32>,
+    x_norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    ffn: Vec<f32>,
+    scores: Vec<f32>,
+    pooled: Vec<f32>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+fn sized(buf: &mut Vec<f32>, n: usize) -> &mut [f32] {
+    if buf.len() < n {
+        buf.resize(n, 0.0);
+    }
+    &mut buf[..n]
+}
+
+fn bitlinear(
+    m: &LoadedModel,
+    x: &[f32],
+    layout: &BitLinearLayout,
+    n_rows: usize,
+    out: &mut [f32],
+) {
+    let packed = &m.body[layout.weights_offset..layout.weights_offset + layout.weights_bytes];
+    let w_scale = model::read_f32(m.body, layout.scale_offset);
+    let bias = layout
+        .bias_offset
+        .map(|off| model::read_f32_vec(m.body, off, layout.out_features));
+    kernels::bitlinear_forward(
+        x,
+        packed,
+        w_scale,
+        bias.as_deref(),
+        n_rows,
+        layout.in_features,
+        layout.out_features,
+        out,
+    );
+}
+
+fn layer_norm_at(
+    m: &LoadedModel,
+    x: &[f32],
+    ln_offset: usize,
+    n_rows: usize,
+    d_model: usize,
+    out: &mut [f32],
+) {
+    let weight = model::read_f32_vec(m.body, ln_offset, d_model);
+    let bias = model::read_f32_vec(m.body, ln_offset + d_model * 4, d_model);
+    parametric_layer_norm(x, &weight, &bias, n_rows, d_model, out);
+}
 
 pub fn embed(text: &str) -> Vec<f32> {
     let m = model::get();
     let h = &m.layout.header;
-
     let d_model = h.d_model as usize;
     let n_layers = h.n_layers as usize;
     let n_heads = h.n_heads as usize;
     let ffn_dim = h.ffn_dim as usize;
     let output_dim = h.output_dim as usize;
     let d_head = d_model / n_heads;
-    let seq_len = tokenizer::MAX_SEQ_LEN;
 
-    // ── 1) Tokenize ─────────────────────────────────────────────────────────
-    let input_ids = tokenizer::tokenize(text);
+    let input_ids = tokenizer::tokenize_active(text);
+    let n = input_ids.len();
 
-    // [Phase A1] Skip padded positions in the forward pass. The tokenizer
-    // right-pads with PAD_TOKEN_ID, so the real tokens occupy 0..n_active and
-    // the rest is padding the attention mask would zero out anyway. Every
-    // downstream per-row op (LN, BitLinear, attention, mean pool) iterates
-    // only over 0..n_active — for typical UI queries this is 3–5× less work.
-    let n_active = input_ids
-        .iter()
-        .filter(|&&id| id != tokenizer::PAD_TOKEN_ID)
-        .count();
+    SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let Scratch { x, x_norm, q, k, v, attn, ffn, scores, pooled } = &mut *sc;
+        let x = sized(x, n * d_model);
+        do_embedding_lookup(&input_ids, m, x);
+        let x_norm = sized(x_norm, n * d_model);
+        let q = sized(q, n * d_model);
+        let k = sized(k, n * d_model);
+        let v = sized(v, n * d_model);
+        let attn = sized(attn, n * d_model);
+        let ffn = sized(ffn, n.min(32) * ffn_dim);
+        let scores = sized(scores, n * n);
 
-    // ── 2) Embedding lookup → [n_active, d_model] ───────────────────────────
-    // Buffer is sized for max seq_len; we only initialize the active prefix.
-    let mut x = vec![0.0f32; seq_len * d_model];
-    do_embedding_lookup(&input_ids[..n_active], m, &mut x[..n_active * d_model]);
-
-    // ── Scratch buffers reused across layers ────────────────────────────────
-    // Sized at max seq_len so we don't re-alloc per query; only the first
-    // n_active rows are written/read on any given call.
-    let mut x_norm = vec![0.0f32; seq_len * d_model];
-    let mut q_buf = vec![0.0f32; seq_len * d_model];
-    let mut k_buf = vec![0.0f32; seq_len * d_model];
-    let mut v_buf = vec![0.0f32; seq_len * d_model];
-    let mut attn_out = vec![0.0f32; seq_len * d_model];
-    let mut attn_residual = vec![0.0f32; seq_len * d_model];
-    let mut ffn_hidden = vec![0.0f32; seq_len * ffn_dim];
-    let mut ffn_out = vec![0.0f32; seq_len * d_model];
-    let mut scores = vec![0.0f32; n_heads * seq_len * seq_len];
-
-    // ── 3) Per-layer transformer blocks ─────────────────────────────────────
-    // BitLinear weights are pre-unpacked to `i8 {-1, 0, +1}` at engine init
-    // (Phase A3), so we read them directly out of `RuntimeWeights` — no more
-    // per-call slicing into `m.body` for the weight bytes.
-    for layer_idx in 0..n_layers {
-        let lw = &m.weights.layers[layer_idx];
-
-        // Pre-LN attention
-        parametric_layer_norm(&x, &lw.ln1_w, &lw.ln1_b, n_active, d_model, &mut x_norm);
-
-        // Q / K / V (no bias)
-        kernels::bitlinear_forward(
-            &x_norm,
-            &lw.wq,
-            lw.wq_scale,
-            None,
-            n_active,
-            d_model,
-            d_model,
-            &mut q_buf,
-        );
-        kernels::bitlinear_forward(
-            &x_norm,
-            &lw.wk,
-            lw.wk_scale,
-            None,
-            n_active,
-            d_model,
-            d_model,
-            &mut k_buf,
-        );
-        kernels::bitlinear_forward(
-            &x_norm,
-            &lw.wv,
-            lw.wv_scale,
-            None,
-            n_active,
-            d_model,
-            d_model,
-            &mut v_buf,
-        );
-
-        // Scaled-dot-product attention. After A1 the mask is unnecessary —
-        // K and V span only the active prefix, so there are no padding keys
-        // to attend to in the first place.
-        // Memory layout: Q/K/V are [n_active, d_model] flat, interpreted as
-        // [n_active, n_heads, d_head] — element (t, h, d) at index
-        // `t * d_model + h * d_head + d`. The padded tail of each buffer is
-        // never read.
-        scaled_dot_product_attention(
-            &q_buf,
-            &k_buf,
-            &v_buf,
-            n_heads,
-            d_head,
-            d_model,
-            n_active,
-            &mut scores,
-            &mut attn_out,
-        );
-
-        // W_out (with bias) — projects concatenated heads back to d_model
-        kernels::bitlinear_forward(
-            &attn_out,
-            &lw.wout,
-            lw.wout_scale,
-            Some(&lw.wout_bias),
-            n_active,
-            d_model,
-            d_model,
-            &mut attn_residual,
-        );
-
-        // Residual add: x += attn_residual (active prefix only)
-        for i in 0..(n_active * d_model) {
-            x[i] += attn_residual[i];
+        for layer_idx in 0..n_layers {
+            let layer = &m.layout.layers[layer_idx];
+            layer_norm_at(m, x, layer.ln1_offset, n, d_model, x_norm);
+            bitlinear(m, x_norm, &layer.w_q, n, q);
+            bitlinear(m, x_norm, &layer.w_k, n, k);
+            bitlinear(m, x_norm, &layer.w_v, n, v);
+            scaled_dot_product_attention(q, k, v, n_heads, d_head, d_model, n, scores, attn);
+            // W_out into x_norm (dead after Q/K/V), then residual.
+            bitlinear(m, attn, &layer.w_out, n, x_norm);
+            for i in 0..n * d_model {
+                x[i] += x_norm[i];
+            }
+            layer_norm_at(m, x, layer.ln2_offset, n, d_model, x_norm);
+            // FFN in 32-row chunks: ffn scratch stays 128 KB at any
+            // sequence length instead of 512 KB at 128 tokens.
+            let mut row = 0;
+            while row < n {
+                let rows = (n - row).min(32);
+                bitlinear(m, &x_norm[row * d_model..(row + rows) * d_model], &layer.fc1, rows, &mut ffn[..rows * ffn_dim]);
+                gelu_inplace(&mut ffn[..rows * ffn_dim]);
+                bitlinear(m, &ffn[..rows * ffn_dim], &layer.fc2, rows, &mut attn[row * d_model..(row + rows) * d_model]);
+                for i in row * d_model..(row + rows) * d_model {
+                    x[i] += attn[i];
+                }
+                row += rows;
+            }
         }
 
-        // Pre-LN FFN
-        parametric_layer_norm(&x, &lw.ln2_w, &lw.ln2_b, n_active, d_model, &mut x_norm);
-
-        // fc1 (with bias) → [n_active, ffn_dim]
-        kernels::bitlinear_forward(
-            &x_norm,
-            &lw.fc1,
-            lw.fc1_scale,
-            Some(&lw.fc1_bias),
-            n_active,
-            d_model,
-            ffn_dim,
-            &mut ffn_hidden,
-        );
-
-        // GELU (exact erf form — matches `F.gelu(approximate='none')`).
-        // Only the active prefix is touched; trailing positions stay 0.
-        gelu_inplace(&mut ffn_hidden[..n_active * ffn_dim]);
-
-        // fc2 (with bias) → [n_active, d_model]
-        kernels::bitlinear_forward(
-            &ffn_hidden,
-            &lw.fc2,
-            lw.fc2_scale,
-            Some(&lw.fc2_bias),
-            n_active,
-            ffn_dim,
-            d_model,
-            &mut ffn_out,
-        );
-
-        // Residual add: x += ffn_out (active prefix only)
-        for i in 0..(n_active * d_model) {
-            x[i] += ffn_out[i];
+        layer_norm_at(m, x, m.layout.ln_final_offset, n, d_model, x_norm);
+        let pooled = sized(pooled, d_model);
+        for d in pooled.iter_mut() {
+            *d = 0.0;
         }
-    }
-
-    // ── 4) Final parametric LN ──────────────────────────────────────────────
-    let mut x_final = vec![0.0f32; seq_len * d_model];
-    parametric_layer_norm(
-        &x,
-        &m.weights.ln_final_w,
-        &m.weights.ln_final_b,
-        n_active,
-        d_model,
-        &mut x_final,
-    );
-
-    // ── 5) Mean pool over the active prefix ─────────────────────────────────
-    let mut pooled = vec![0.0f32; d_model];
-    for t in 0..n_active {
-        let row = &x_final[t * d_model..(t + 1) * d_model];
-        for d in 0..d_model {
-            pooled[d] += row[d];
+        for t in 0..n {
+            let row = &x_norm[t * d_model..(t + 1) * d_model];
+            for d in 0..d_model {
+                pooled[d] += row[d];
+            }
         }
-    }
-    let inv_n = 1.0 / (n_active as f32).max(1e-9);
-    for d in 0..d_model {
-        pooled[d] *= inv_n;
-    }
-
-    // ── 6) fp32 projection (NOT ternary) ────────────────────────────────────
-    let mut projected = vec![0.0f32; output_dim];
-    fp32_linear(
-        &pooled,
-        &m.weights.projection_w,
-        &m.weights.projection_b,
-        d_model,
-        output_dim,
-        &mut projected,
-    );
-
-    // ── 7) L2 normalize ─────────────────────────────────────────────────────
-    let norm_sq: f32 = projected.iter().map(|&v| v * v).sum();
-    let inv_norm = 1.0 / norm_sq.sqrt().max(1e-12);
-    for v in projected.iter_mut() {
-        *v *= inv_norm;
-    }
-
-    projected
+        let inv_n = 1.0 / (n as f32).max(1e-9);
+        for d in pooled.iter_mut() {
+            *d *= inv_n;
+        }
+        let mut projected = vec![0.0f32; output_dim];
+        fp32_linear_bytes(
+            pooled,
+            m.body,
+            m.layout.projection_weights_offset,
+            m.layout.projection_bias_offset,
+            d_model,
+            output_dim,
+            &mut projected,
+        );
+        let norm_sq: f32 = projected.iter().map(|&v| v * v).sum();
+        let inv_norm = 1.0 / norm_sq.sqrt().max(1e-12);
+        for v in projected.iter_mut() {
+            *v *= inv_norm;
+        }
+        projected
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -260,14 +190,14 @@ fn do_embedding_lookup(ids: &[u32], m: &LoadedModel, out: &mut [f32]) {
         let weights: &[i8] = unsafe {
             core::slice::from_raw_parts(weights_bytes.as_ptr() as *const i8, weights_bytes.len())
         };
-        kernels::embedding_lookup(ids, weights, &m.weights.embedding_scales, d_model, out);
+        kernels::embedding_lookup(ids, weights, &body[layout.embedding_scales_offset..layout.embedding_scales_offset + layout.embedding_scales_bytes], d_model, out);
     }
 
     #[cfg(any(feature = "emb_ternary", feature = "emb_int4"))]
     {
         let packed = &body[layout.embedding_weights_offset
             ..layout.embedding_weights_offset + layout.embedding_weights_bytes];
-        kernels::embedding_lookup(ids, packed, &m.weights.embedding_scales, d_model, out);
+        kernels::embedding_lookup(ids, packed, &body[layout.embedding_scales_offset..layout.embedding_scales_offset + layout.embedding_scales_bytes], d_model, out);
     }
 }
 
@@ -326,14 +256,11 @@ fn scaled_dot_product_attention(
     n_heads: usize,
     d_head: usize,
     d_model: usize,
-    seq_len: usize,       // n_active after A1 — all positions are real
-    scores: &mut [f32],   // [n_heads × seq_len × seq_len] scratch (max-sized buffer)
-    attn_out: &mut [f32], // [seq_len × d_model] result (max-sized buffer)
+    seq_len: usize,
+    scores: &mut [f32], // [seq_len x seq_len] scratch, one head at a time
+    attn_out: &mut [f32],
 ) {
     let scale_factor = 1.0 / (d_head as f32).sqrt();
-    let tt = seq_len * seq_len;
-
-    // 1) scores[h, t1, t2] = (Q[t1, h, :] · K[t2, h, :]) / sqrt(d_head)
     for h in 0..n_heads {
         for t1 in 0..seq_len {
             for t2 in 0..seq_len {
@@ -343,22 +270,14 @@ fn scaled_dot_product_attention(
                 for d in 0..d_head {
                     dot += q[q_base + d] * k[k_base + d];
                 }
-                scores[h * tt + t1 * seq_len + t2] = dot * scale_factor;
+                scores[t1 * seq_len + t2] = dot * scale_factor;
             }
         }
-    }
-
-    // 2) Softmax over t2 (stable, max-subtract). No key-masking needed after
-    //    A1 — the caller pre-truncates Q/K/V to the active prefix.
-    for h in 0..n_heads {
         for t1 in 0..seq_len {
-            let row_off = h * tt + t1 * seq_len;
+            let row_off = t1 * seq_len;
             let mut max_val = f32::NEG_INFINITY;
             for t2 in 0..seq_len {
-                let v = scores[row_off + t2];
-                if v > max_val {
-                    max_val = v;
-                }
+                max_val = max_val.max(scores[row_off + t2]);
             }
             let mut sum = 0.0f32;
             for t2 in 0..seq_len {
@@ -371,18 +290,13 @@ fn scaled_dot_product_attention(
                 scores[row_off + t2] *= inv_sum;
             }
         }
-    }
-
-    // 3) attn_out[t1, h, d] = sum_{t2} scores[h, t1, t2] * V[t2, h, d]
-    for t1 in 0..seq_len {
-        for h in 0..n_heads {
-            let s_base = h * tt + t1 * seq_len;
+        for t1 in 0..seq_len {
+            let s_base = t1 * seq_len;
             let out_base = t1 * d_model + h * d_head;
             for d in 0..d_head {
                 let mut acc = 0.0f32;
                 for t2 in 0..seq_len {
-                    let v_val = v[t2 * d_model + h * d_head + d];
-                    acc += scores[s_base + t2] * v_val;
+                    acc += scores[s_base + t2] * v[t2 * d_model + h * d_head + d];
                 }
                 attn_out[out_base + d] = acc;
             }
@@ -413,24 +327,20 @@ fn gelu_inplace(x: &mut [f32]) {
 // Standard `F.linear(input, weights, bias)` for the [d_model → output_dim] head.
 // Weights are row-major [out_features × in_features].
 
-fn fp32_linear(
+fn fp32_linear_bytes(
     input: &[f32],
-    weights: &[f32], // [out_features × in_features] row-major
-    bias: &[f32],    // [out_features]
+    body: &[u8],
+    weights_offset: usize,
+    bias_offset: usize,
     in_features: usize,
     out_features: usize,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(input.len(), in_features);
-    debug_assert_eq!(weights.len(), out_features * in_features);
-    debug_assert_eq!(bias.len(), out_features);
-    debug_assert_eq!(out.len(), out_features);
-
     for j in 0..out_features {
-        let w_row = &weights[j * in_features..(j + 1) * in_features];
-        let mut acc = bias[j];
+        let row_off = weights_offset + j * in_features * 4;
+        let mut acc = model::read_f32(body, bias_offset + j * 4);
         for i in 0..in_features {
-            acc += input[i] * w_row[i];
+            acc += input[i] * model::read_f32(body, row_off + i * 4);
         }
         out[j] = acc;
     }

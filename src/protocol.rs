@@ -1,0 +1,162 @@
+// Stdio JSON-lines sidecar protocol for the memory engine.
+// One request per line: {"id":1,"method":"match","params":{...}}
+// (flat fields beside method are also accepted). One response per
+// line: {"id":1,"ok":true,"result":{...}} or {"id":1,"ok":false,
+// "error":"..."}. No HTTP port, no auth surface: the parent process
+// owns the pipe. A bad line gets an error response, never a crash.
+
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::embedder::Embedder;
+use crate::engine::{tier_budget, ClaimInput, Engine, PROTOCOL_VERSION};
+
+pub const METHODS: &[&str] = &[
+    "hello", "harvest", "claim", "bond", "bond_manual", "match", "hot_delta",
+    "forget", "recall", "consolidate", "note", "note_page", "notes",
+    "import", "export", "stats", "doctor",
+];
+
+fn s<'a>(p: &'a Value, key: &str) -> &'a str {
+    p.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+fn scope_of(p: &Value) -> &str {
+    let sc = s(p, "scope");
+    if sc.is_empty() { "owner" } else { sc }
+}
+fn tier_of(p: &Value) -> &str {
+    let t = s(p, "tier");
+    if t.is_empty() { "standard" } else { t }
+}
+fn shown_of(p: &Value) -> Vec<String> {
+    p.get("shown")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect())
+        .unwrap_or_default()
+}
+
+pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, String> {
+    match method {
+        "hello" => Ok(json!({
+            "protocol": PROTOCOL_VERSION,
+            "version": env!("CARGO_PKG_VERSION"),
+            "capabilities": METHODS,
+            "tiers": [tier_budget("small"), tier_budget("standard"), tier_budget("large")],
+            "embedder": crate::embedder::TernlightEmbedder::new().model_id(),
+        })),
+        "harvest" => {
+            let summary = s(p, "summary");
+            if summary.is_empty() {
+                return Err("harvest: summary is required".into());
+            }
+            let session = p.get("session").and_then(|v| v.as_str());
+            Ok(serde_json::to_value(engine.harvest(session, scope_of(p), summary)).unwrap_or(json!({})))
+        }
+        "claim" => {
+            let input = ClaimInput {
+                kind: {
+                    let k = s(p, "kind");
+                    if k.is_empty() { "fact".into() } else { k.into() }
+                },
+                key: p.get("key").and_then(|v| v.as_str()).map(|x| x.to_string()),
+                text: s(p, "text").to_string(),
+                scope: scope_of(p).to_string(),
+                source: {
+                    let src = s(p, "source");
+                    if src.is_empty() { "protocol".into() } else { src.into() }
+                },
+                session: p.get("session").and_then(|v| v.as_str()).map(|x| x.to_string()),
+                confidence: p.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.8),
+                trust: p.get("trust").and_then(|v| v.as_i64()).unwrap_or(0),
+                valid_from: p.get("valid_from").and_then(|v| v.as_i64()),
+                recorded_at: p.get("recorded_at").and_then(|v| v.as_i64()),
+                id: p.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()),
+            };
+            let (claim, outcome) = engine.insert_claim(&input)?;
+            Ok(json!({
+                "claim": claim,
+                "outcome": match outcome {
+                    crate::engine::InsertOutcome::Inserted(sup) => json!({"inserted": true, "superseded": sup}),
+                    crate::engine::InsertOutcome::Deduped => json!({"deduped": true}),
+                    crate::engine::InsertOutcome::BlockedResurrection => json!({"blocked_resurrection": true}),
+                },
+            }))
+        }
+        "bond" => Ok(engine.bond(scope_of(p), tier_of(p))),
+        "bond_manual" => {
+            engine.set_bond_manual(scope_of(p), s(p, "text"));
+            Ok(json!({ "ok": true, "scope": scope_of(p) }))
+        }
+        "match" => Ok(engine.match_query(s(p, "query"), scope_of(p), tier_of(p), &shown_of(p))),
+        "hot_delta" => Ok(engine.hot_delta(
+            scope_of(p),
+            p.get("since").and_then(|v| v.as_i64()).unwrap_or(0),
+            &shown_of(p),
+            tier_of(p),
+        )),
+        "forget" => {
+            let target = {
+                let t = s(p, "id_or_text");
+                if t.is_empty() { s(p, "text") } else { t }
+            };
+            if target.is_empty() {
+                return Err("forget: id_or_text is required".into());
+            }
+            Ok(engine.forget(scope_of(p), target))
+        }
+        "recall" => Ok(engine.recall(s(p, "query"), scope_of(p), tier_of(p))),
+        "consolidate" => Ok(engine.consolidate()),
+        "note" => {
+            let kind = {
+                let k = s(p, "kind");
+                if k.is_empty() { "topic" } else { k }
+            };
+            let id = engine.upsert_note(kind, s(p, "name"), scope_of(p), s(p, "body"), "protocol");
+            Ok(json!({ "id": id }))
+        }
+        "note_page" => {
+            let kind = {
+                let k = s(p, "kind");
+                if k.is_empty() { "topic" } else { k }
+            };
+            Ok(engine.note_page(kind, s(p, "name"), scope_of(p)))
+        }
+        "notes" => Ok(engine.list_notes(scope_of(p))),
+        "import" => engine.import_path(s(p, "path"), scope_of(p)),
+        "export" => engine.export_path(s(p, "path"), scope_of(p)),
+        "stats" => Ok(engine.stats()),
+        "doctor" => Ok(engine.doctor()),
+        other => Err(format!("unknown method: {other}")),
+    }
+}
+
+pub fn handle_line(engine: &Engine, line: &str) -> Value {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return json!({ "id": null, "ok": false, "error": format!("invalid json: {e}") }),
+    };
+    let id = req.get("id").cloned().unwrap_or(json!(null));
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    // Params may be nested under "params" or flat beside "method".
+    let params = req.get("params").cloned().unwrap_or_else(|| req.clone());
+    match dispatch(engine, method, &params) {
+        Ok(result) => json!({ "id": id, "ok": true, "result": result }),
+        Err(error) => json!({ "id": id, "ok": false, "error": error }),
+    }
+}
+
+pub fn run(engine: Arc<Engine>) {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = handle_line(&engine, &line);
+        let _ = writeln!(stdout, "{response}");
+        let _ = stdout.flush();
+    }
+}

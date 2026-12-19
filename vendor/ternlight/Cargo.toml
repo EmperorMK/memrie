@@ -19,6 +19,5 @@ emb_ternary = []
 emb_int4 = []
 
 [dependencies]
-tokenizers = { version = "0.19", default-features = false, features = ["unstable_wasm", "fancy-regex"] }
 sha2 = { version = "0.10", default-features = false }
 libm = { version = "0.2", default-features = false }

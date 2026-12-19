@@ -5,7 +5,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 use crate::embedder::{cosine, Embedder};
-use crate::store::{CacheRow, StatsDay, Store};
+use crate::store::{quantize_i8, CacheRow, StatsDay, Store};
 use crate::util::{fnv64, iso_days_ago, now_iso, today};
 
 /// Semantic queries paraphrase each other well below identity, so the
@@ -34,6 +34,24 @@ pub struct LookupResult {
     pub entry: Option<CacheEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+}
+
+/// Stored cache vector: int8-quantized JSON {"s":scale,"q":[...]}.
+/// Legacy rows hold a plain f64 array; both decode here.
+fn encode_embedding(emb: &[f64]) -> String {
+    let f32s: Vec<f32> = emb.iter().map(|v| *v as f32).collect();
+    let (q, scale) = quantize_i8(&f32s);
+    json!({ "s": scale, "q": q }).to_string()
+}
+
+fn decode_embedding(text: &str) -> Option<Vec<f64>> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if let Some(arr) = value.as_array() {
+        return Some(arr.iter().filter_map(|v| v.as_f64()).collect());
+    }
+    let scale = value.get("s")?.as_f64()?;
+    let q = value.get("q")?.as_array()?;
+    Some(q.iter().filter_map(|v| v.as_i64()).map(|v| v as f64 * scale).collect())
 }
 
 pub struct EmbeddingCache {
@@ -70,9 +88,9 @@ impl EmbeddingCache {
             if r.model != self.embedder.model_id() {
                 continue;
             }
-            let emb: Vec<f64> = match serde_json::from_str(&r.embedding) {
-                Ok(v) => v,
-                Err(_) => continue,
+            let emb: Vec<f64> = match decode_embedding(&r.embedding) {
+                Some(v) => v,
+                None => continue,
             };
             // handle dim mismatch (Google 3072 vs local 384) -> skip
             if emb.len() != q_emb.len() {
@@ -89,7 +107,7 @@ impl EmbeddingCache {
             if best_score >= threshold {
                 self.store.cache_update_hit(&b.id, &now_iso());
                 self.store.cache_stats_bump(&day, true);
-                let emb: Vec<f64> = serde_json::from_str(&b.embedding).unwrap_or_default();
+                let emb: Vec<f64> = decode_embedding(&b.embedding).unwrap_or_default();
                 return LookupResult {
                     hit: true,
                     entry: Some(CacheEntry {
@@ -118,7 +136,7 @@ impl EmbeddingCache {
         let emb = self.embedder.embed(query)?;
         let id = fnv64(&format!("{}{}", query, answer));
         let now = now_iso();
-        let emb_json = serde_json::to_string(&emb).unwrap_or_else(|_| "[]".to_string());
+        let emb_json = encode_embedding(&emb);
         self.store.cache_insert(
             &id,
             query,
