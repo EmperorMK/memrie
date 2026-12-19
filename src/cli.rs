@@ -303,7 +303,7 @@ pub fn main_cli() {
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     match cmd {
         None | Some("--help") | Some("-h") | Some("help") => help(),
-        Some("--version") | Some("-v") => println!("{}", mcp::VERSION),
+        Some("--version") | Some("-v") | Some("version") => println!("memrie {}", mcp::VERSION),
         Some("extract") => extract::run(&rest),
         Some("build") | Some("context") => run_build(&rest),
         Some("cache") => run_cache(&rest),

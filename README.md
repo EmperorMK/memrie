@@ -1,6 +1,6 @@
 # memrie
 
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/EmperorMK/memrie)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/EmperorMK/memrie)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 
@@ -18,7 +18,7 @@ Install the prebuilt binary (Linux amd64 and arm64):
 The installer reads `releases/latest`, downloads the build for your
 platform, verifies its sha256 against the release manifest, and installs to
 `~/.local/bin/memrie`. Pin a version with
-`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.4.0`, or pass
+`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.5.0`, or pass
 `--no-modify-path` to leave your shell profile alone. There is no macOS
 build yet.
 
@@ -32,7 +32,7 @@ recall fuses SQLite FTS5 BM25 with local semantic vectors, so
 still land:
 
     $ memrie --version
-    0.4.0
+    memrie 0.5.0
     $ memrie memory semantic --add "User prefers direct answers"
     {
       "id": "1ddc313c3588ccf9"
@@ -233,7 +233,7 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex. Dedup is by normalized text, so the same fact
   added twice bumps its recall count instead of duplicating.
-- `serve` health reports the binary version (`0.4.0`).
+- `serve` health reports the binary version (`0.5.0`).
 - Rust rewrite of `memrie-cli` 0.2.x. Existing `memrie.db` files open
   as-is: the embeddings table and cache model stamp are additive, and
   stored vectors are stamped by model so swapping embedders rebuilds
