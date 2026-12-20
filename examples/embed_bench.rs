@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use memrie::embedder::{Embedder, TernlightEmbedder};
+use memrie::engine::{ClaimInput, Engine};
 use memrie::mem::semantic::SemanticMemory;
 use memrie::store::SqliteStore;
 
@@ -146,6 +147,36 @@ fn main() {
         }
     }
     println!("hybrid recall:   recall@1 {}/20 recall@3 {}/20", hh1, hh3);
+
+    // Next-four checks: second-hop edge recall and as-of temporal.
+    let e = Engine::open(":memory:").unwrap();
+    let claim = |text: &str, session: &str, key: Option<&str>, valid_from: Option<i64>| {
+        e.insert_claim(&ClaimInput {
+            kind: "fact".into(),
+            key: key.map(str::to_string),
+            text: text.into(),
+            scope: "owner".into(),
+            source: "bench".into(),
+            session: Some(session.into()),
+            confidence: 0.9,
+            trust: 1,
+            valid_from,
+            recorded_at: valid_from,
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    claim("Tunnel sleeps after twenty minutes idle Zorblax", "s1", None, None);
+    claim("Wake splash page publishes signed ephemeral event Zorblax", "s1", None, None);
+    claim("User editor is Vim for daily coding work", "s2", Some("editor"), Some(1_767_225_600_000));
+    claim("User editor is Helix for daily coding work", "s3", Some("editor"), Some(1_772_323_200_000));
+    e.consolidate();
+    e.set_leg_modes("active", "shadow", "shadow");
+    let hop = e.match_query("tunnel sleeps idle minutes", "owner", "standard", &[]);
+    let hop_ok = hop["text"].as_str().unwrap_or("").contains("splash");
+    let feb = e.recall_as_of("editor daily coding", "owner", "standard", 1_767_312_000_000, false);
+    let asof_ok = feb.to_string().contains("Vim") && !feb.to_string().contains("Helix");
+    println!("second-hop edge: {} as-of temporal: {}", if hop_ok { "hit" } else { "MISS" }, if asof_ok { "hit" } else { "MISS" });
     let _ = std::fs::remove_file(&path);
 
     let texts: Vec<&str> = DOCS

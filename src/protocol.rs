@@ -15,7 +15,7 @@ use crate::engine::{tier_budget, ClaimInput, Engine, MediaInput, PROTOCOL_VERSIO
 
 pub const METHODS: &[&str] = &[
     "hello", "harvest", "claim", "media_put", "bond", "bond_manual", "match", "hot_delta",
-    "forget", "recall", "consolidate", "note", "note_page", "notes", "episode",
+    "forget", "recall", "timeline", "feedback", "alias", "consolidate", "note", "note_page", "notes", "episode",
     "import", "export", "stats", "doctor",
 ];
 
@@ -72,6 +72,7 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
                 confidence: p.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.8),
                 trust: p.get("trust").and_then(|v| v.as_i64()).unwrap_or(0),
                 valid_from: p.get("valid_from").and_then(|v| v.as_i64()),
+                valid_to: p.get("valid_to").and_then(|v| v.as_i64()),
                 recorded_at: p.get("recorded_at").and_then(|v| v.as_i64()),
                 id: p.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()),
                 // Migration import: status lands with the insert so a
@@ -170,7 +171,30 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
             }
             Ok(engine.forget(scope_of(p), target))
         }
-        "recall" => Ok(engine.recall(s(p, "query"), scope_of(p), tier_of(p))),
+        "recall" => Ok(engine.recall_ctx(
+            s(p, "query"),
+            scope_of(p),
+            tier_of(p),
+            p.get("as_of").and_then(|v| v.as_i64()),
+            p.get("history").and_then(|v| v.as_bool()).unwrap_or(false),
+            p.get("session").and_then(|v| v.as_str()),
+        )),
+        "timeline" => Ok(engine.timeline(scope_of(p), s(p, "key"))),
+        "feedback" => Ok(engine.feedback(
+            scope_of(p),
+            s(p, "memory_id"),
+            s(p, "outcome"),
+            p.get("session").and_then(|v| v.as_str()),
+        )),
+        // Alias control: explicit confirm/reject from the harness or
+        // user. Candidates never affect recall; confirmed aliases
+        // expand only in active alias mode (shadow gate).
+        "alias" => Ok(engine.alias_control(
+            scope_of(p),
+            s(p, "canonical"),
+            s(p, "alias"),
+            s(p, "action"),
+        )),
         "consolidate" => Ok(engine.consolidate()),
         "note" => {
             let kind = {

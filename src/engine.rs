@@ -129,6 +129,11 @@ pub struct Claim {
     pub supersedes: Option<String>,
     pub superseded_by: Option<String>,
     pub valid_from: Option<i64>,
+    /// End of validity window (supersession or forget time); null
+    /// while the claim is still valid. Bitemporal: valid_from/to say
+    /// when the fact was true, recorded_at when Memrie learned it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<i64>,
     pub recorded_at: i64,
     pub usage: i64,
     /// Who stated the claim, when the writer knows (a speaker id, or
@@ -213,6 +218,7 @@ pub struct ClaimInput {
     pub confidence: f64,
     pub trust: i64,
     pub valid_from: Option<i64>,
+    pub valid_to: Option<i64>,
     pub recorded_at: Option<i64>,
     pub id: Option<String>,
     /// Import status: "superseded" or "forgotten" inserts the claim
@@ -241,6 +247,19 @@ pub struct Engine {
     conn: Mutex<Connection>,
     path: String,
     embedder: TernlightEmbedder,
+    /// Shadow gates for the next-four legs: "shadow" logs what the
+    /// leg would add or change with zero injection change, "active"
+    /// lets it affect ranking. Env MEMRIE_EDGE_MODE,
+    /// MEMRIE_ALIAS_MODE, MEMRIE_FEEDBACK_MODE; default shadow.
+    modes: Mutex<(String, String, String)>,
+    shadow_edge_hits: Mutex<Vec<Value>>,
+}
+
+fn leg_mode(env_key: &str) -> String {
+    match std::env::var(env_key).unwrap_or_default().trim().to_lowercase().as_str() {
+        "active" | "on" => "active".to_string(),
+        _ => "shadow".to_string(),
+    }
 }
 
 /// Additive column migration for databases written before a column
@@ -259,7 +278,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
     }
 }
 
-const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, recorded_at, usage, author_id, reinforcement_count, last_seen_at, curator_flags, norm_hash";
+const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, valid_to, recorded_at, usage, author_id, reinforcement_count, last_seen_at, curator_flags, norm_hash";
 
 pub fn parse_flags(raw: &str) -> Vec<String> {
     let mut flags: Vec<String> = raw.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
@@ -283,13 +302,14 @@ fn row_claim(r: &rusqlite::Row) -> rusqlite::Result<Claim> {
         supersedes: r.get(10)?,
         superseded_by: r.get(11)?,
         valid_from: r.get(12)?,
-        recorded_at: r.get(13)?,
-        usage: r.get(14)?,
-        author_id: r.get(15)?,
-        reinforcement_count: r.get(16)?,
-        last_seen_at: r.get(17)?,
-        curator_flags: parse_flags(&r.get::<_, String>(18)?),
-        norm_hash: r.get(19)?,
+        valid_to: r.get(13)?,
+        recorded_at: r.get(14)?,
+        usage: r.get(15)?,
+        author_id: r.get(16)?,
+        reinforcement_count: r.get(17)?,
+        last_seen_at: r.get(18)?,
+        curator_flags: parse_flags(&r.get::<_, String>(19)?),
+        norm_hash: r.get(20)?,
     })
 }
 
@@ -433,6 +453,65 @@ impl Engine {
                 first_seen_at INTEGER NOT NULL DEFAULT 0,
                 last_seen_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (claim_id, session)
+            );
+            CREATE TABLE IF NOT EXISTS memory_edges (
+                scope TEXT NOT NULL,
+                from_kind TEXT NOT NULL,
+                from_id TEXT NOT NULL,
+                to_kind TEXT NOT NULL,
+                to_id TEXT NOT NULL,
+                edge_type TEXT NOT NULL,
+                weight REAL NOT NULL DEFAULT 1.0,
+                hits INTEGER NOT NULL DEFAULT 1,
+                first_seen_at INTEGER NOT NULL DEFAULT 0,
+                last_seen_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, from_kind, from_id, to_kind, to_id, edge_type)
+            );
+            CREATE INDEX IF NOT EXISTS memory_edges_from ON memory_edges(scope, from_kind, from_id, weight DESC);
+            CREATE TABLE IF NOT EXISTS entities (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                canonical TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'unknown',
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(scope, canonical)
+            );
+            CREATE TABLE IF NOT EXISTS entity_aliases (
+                scope TEXT NOT NULL,
+                alias_key TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'candidate',
+                evidence INTEGER NOT NULL DEFAULT 1,
+                first_seen_at INTEGER NOT NULL DEFAULT 0,
+                last_seen_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, alias_key)
+            );
+            CREATE TABLE IF NOT EXISTS alias_evidence (
+                scope TEXT NOT NULL,
+                alias_key TEXT NOT NULL,
+                session TEXT NOT NULL,
+                PRIMARY KEY (scope, alias_key, session)
+            );
+            CREATE TABLE IF NOT EXISTS retrieval_events (
+                id INTEGER PRIMARY KEY,
+                scope TEXT NOT NULL,
+                session TEXT,
+                memory_kind TEXT NOT NULL,
+                memory_id TEXT NOT NULL,
+                leg TEXT NOT NULL,
+                rank INTEGER NOT NULL DEFAULT 0,
+                score REAL NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL DEFAULT 'injected',
+                at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS retrieval_events_mem ON retrieval_events(scope, memory_kind, memory_id, at);
+            CREATE TABLE IF NOT EXISTS shadow_events (
+                id INTEGER PRIMARY KEY,
+                leg TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                at INTEGER NOT NULL DEFAULT 0
             );",
         )
         .map_err(|e| format!("init engine db: {e}"))?;
@@ -452,6 +531,18 @@ impl Engine {
         ensure_column(&conn, "claims", "last_seen_at", "last_seen_at INTEGER NOT NULL DEFAULT 0");
         ensure_column(&conn, "claims", "curator_flags", "curator_flags TEXT NOT NULL DEFAULT ''");
         ensure_column(&conn, "episodes", "curator_flags", "curator_flags TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "claims", "valid_to", "valid_to INTEGER");
+        // Backfill validity windows for rows retired before valid_to
+        // existed: superseded claims end when their successor began
+        // (or was recorded), forgotten claims at last sighting.
+        let _ = conn.execute_batch(
+            "UPDATE claims SET valid_to = COALESCE(
+                 (SELECT COALESCE(w.valid_from, w.recorded_at) FROM claims w WHERE w.id = claims.superseded_by),
+                 last_seen_at, recorded_at)
+             WHERE status='superseded' AND valid_to IS NULL;
+             UPDATE claims SET valid_to = COALESCE(NULLIF(last_seen_at,0), recorded_at)
+             WHERE status='forgotten' AND valid_to IS NULL;",
+        );
         let _ = conn.execute_batch(
             "UPDATE claims SET last_seen_at = recorded_at WHERE last_seen_at = 0;
              INSERT OR IGNORE INTO claim_sessions(claim_id, session, first_seen_at, last_seen_at)
@@ -465,11 +556,45 @@ impl Engine {
                  WHERE id NOT IN (SELECT id FROM episodes_fts);
              DELETE FROM episodes_fts WHERE id NOT IN (SELECT id FROM episodes);",
         );
-        Ok(Engine { conn: Mutex::new(conn), path: path.to_string(), embedder: TernlightEmbedder::new() })
+        Ok(Engine {
+            conn: Mutex::new(conn),
+            path: path.to_string(),
+            embedder: TernlightEmbedder::new(),
+            modes: Mutex::new((
+                leg_mode("MEMRIE_EDGE_MODE"),
+                leg_mode("MEMRIE_ALIAS_MODE"),
+                leg_mode("MEMRIE_FEEDBACK_MODE"),
+            )),
+            shadow_edge_hits: Mutex::new(Vec::new()),
+        })
     }
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Set shadow-gate modes (edge, alias, feedback). Anything but
+    /// "active" is shadow.
+    pub fn set_leg_modes(&self, edge: &str, alias: &str, feedback: &str) {
+        let norm = |m: &str| if m == "active" { "active".to_string() } else { "shadow".to_string() };
+        *self.modes.lock().unwrap() = (norm(edge), norm(alias), norm(feedback));
+    }
+
+    pub fn leg_modes(&self) -> (String, String, String) {
+        self.modes.lock().unwrap().clone()
+    }
+
+    fn shadow_log(&self, leg: &str, scope: &str, payload: &Value) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "INSERT INTO shadow_events(leg, scope, payload, at) VALUES(?1,?2,?3,?4)",
+            params![leg, scope, payload.to_string(), now_ms()],
+        );
+        // Retention cap: shadow logs are review material, not archive.
+        let _ = c.execute(
+            "DELETE FROM shadow_events WHERE id NOT IN (SELECT id FROM shadow_events ORDER BY id DESC LIMIT 5000)",
+            [],
+        );
     }
 
     // ── claims ──────────────────────────────────────────────────────
@@ -628,6 +753,7 @@ impl Engine {
             supersedes: input.supersedes.clone().filter(|x| !x.trim().is_empty() && x != &id),
             superseded_by,
             valid_from: input.valid_from,
+            valid_to: input.valid_to.or(if status=="active" {None} else {Some(recorded_at)}),
             recorded_at,
             usage: 0,
             author_id,
@@ -639,9 +765,9 @@ impl Engine {
         {
             let c = self.conn.lock().unwrap();
             c.execute(
-                "INSERT INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,recorded_at,usage,author_id,reinforcement_count,last_seen_at,curator_flags)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,1,?,'')",
-                params![claim.id, claim.kind, claim.key, claim.text, norm_hash, claim.scope, claim.source, claim.session, claim.confidence, claim.trust, claim.status, claim.supersedes, claim.superseded_by, claim.valid_from, claim.recorded_at, claim.author_id, claim.recorded_at],
+                "INSERT INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,valid_to,recorded_at,usage,author_id,reinforcement_count,last_seen_at,curator_flags)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,1,?,'')",
+                params![claim.id, claim.kind, claim.key, claim.text, norm_hash, claim.scope, claim.source, claim.session, claim.confidence, claim.trust, claim.status, claim.supersedes, claim.superseded_by, claim.valid_from, claim.valid_to, claim.recorded_at, claim.author_id, claim.recorded_at],
             )
             .map_err(|e| format!("insert claim: {e}"))?;
             // Forgotten claims stay out of every index; superseded
@@ -741,6 +867,11 @@ impl Engine {
                 params![input.valid_from, out.id],
             );
             out.valid_from = input.valid_from;
+        }
+        if input.valid_to.is_some() && out.valid_to.is_none() {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute("UPDATE claims SET valid_to=?1 WHERE id=?2", params![input.valid_to, out.id]);
+            out.valid_to = input.valid_to;
         }
         if want_status != "active" && out.status != want_status {
             // Forgotten is terminal; superseded never downgrades it.
@@ -842,11 +973,19 @@ impl Engine {
     }
 
     fn retire_claim(&self, id: &str, status: &str, by: Option<&str>) {
+        // Validity window closes: at the successor's valid_from (or
+        // recorded_at) for supersession, at forget time for
+        // forgotten. An existing valid_to (imported history) stands.
+        let valid_to: i64 = by
+            .and_then(|b| self.claims_where("WHERE id=?1", params![b]).into_iter().next())
+            .map(|w| w.valid_from.unwrap_or(w.recorded_at))
+            .unwrap_or_else(now_ms);
         {
             let c = self.conn.lock().unwrap();
             let _ = c.execute(
-                "UPDATE claims SET status=?1, superseded_by=COALESCE(?2, superseded_by) WHERE id=?3",
-                params![status, by, id],
+                "UPDATE claims SET status=?1, superseded_by=COALESCE(?2, superseded_by),
+                 valid_to=COALESCE(valid_to, ?3) WHERE id=?4",
+                params![status, by, valid_to, id],
             );
             if status == "forgotten" {
                 let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
@@ -1019,13 +1158,21 @@ impl Engine {
         {
             let c = self.conn.lock().unwrap();
             for id in &forgotten {
-                let _ = c.execute("UPDATE claims SET status='forgotten' WHERE id=?1", params![id]);
+                let _ = c.execute(
+                    "UPDATE claims SET status='forgotten', valid_to=COALESCE(valid_to, ?2) WHERE id=?1",
+                    params![id, now_ms()],
+                );
                 let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
                 let _ = c.execute(
                     "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
                     params![id],
                 );
             }
+        }
+        // Forgetting a recently injected memory is the strongest
+        // negative ranking signal.
+        for id in &forgotten {
+            let _ = self.feedback(scope, id, "corrected", None);
         }
         let (refs_deleted, files_deleted, files_retained) = self.cleanup_media_refs(&forgotten);
         json!({
@@ -1482,6 +1629,8 @@ struct Candidate {
     chunk_prefix: Option<String>,
     media: Option<MediaRef>,
     decay_demoted: bool,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
 }
 
 impl Candidate {
@@ -1529,6 +1678,8 @@ fn claim_candidate(
     author_id: Option<String>,
     media: Option<MediaRef>,
     decay_demoted: bool,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
 ) -> Candidate {
     Candidate {
         kind: "claim".to_string(),
@@ -1550,6 +1701,8 @@ fn claim_candidate(
         recorded_at,
         media,
         decay_demoted,
+        valid_from,
+        valid_to,
     }
 }
 
@@ -1593,6 +1746,8 @@ fn note_candidate(
         recorded_at: updated_at,
         media: None,
         decay_demoted: false,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -1642,6 +1797,8 @@ fn episode_candidate(
         recorded_at,
         media: None,
         decay_demoted: false,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -1665,7 +1822,7 @@ fn parse_iso_ms(at: &str) -> Option<i64> {
     Some(days * 86_400_000)
 }
 
-const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id, c.curator_flags, m.claim_id, m.media_kind, m.content_hash, m.descriptor, m.caption, m.filename, m.mime_type, m.path, m.file_id, m.album_id, m.scope, m.author_id, m.width, m.height, m.duration_ms, m.size_bytes, m.seen_count, m.created_at, m.last_seen_at";
+const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id, c.curator_flags, c.valid_from, c.valid_to, m.claim_id, m.media_kind, m.content_hash, m.descriptor, m.caption, m.filename, m.mime_type, m.path, m.file_id, m.album_id, m.scope, m.author_id, m.width, m.height, m.duration_ms, m.size_bytes, m.seen_count, m.created_at, m.last_seen_at";
 const CLAIM_MEDIA_JOIN: &str = "LEFT JOIN media_refs m ON m.claim_id = c.id";
 const NOTE_CAND_COLS: &str =
     "n.id, n.kind, n.name, n.body, n.scope, n.source, n.usage, n.opened, n.updated_at";
@@ -1674,27 +1831,27 @@ const EPISODE_CAND_COLS: &str =
 
 fn row_claim_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
     let flags: String = r.get(13)?;
-    let media = match r.get::<_, Option<String>>(14)? {
+    let media = match r.get::<_, Option<String>>(16)? {
         Some(claim_id) => Some(MediaRef {
             claim_id,
-            media_kind: r.get(15)?,
-            content_hash: r.get(16)?,
-            descriptor: r.get(17)?,
-            caption: r.get(18)?,
-            filename: r.get(19)?,
-            mime_type: r.get(20)?,
-            path: r.get(21)?,
-            file_id: r.get(22)?,
-            album_id: r.get(23)?,
-            scope: r.get(24)?,
-            author_id: r.get(25)?,
-            width: r.get(26)?,
-            height: r.get(27)?,
-            duration_ms: r.get(28)?,
-            size_bytes: r.get(29)?,
-            seen_count: r.get(30)?,
-            created_at: r.get(31)?,
-            last_seen_at: r.get(32)?,
+            media_kind: r.get(17)?,
+            content_hash: r.get(18)?,
+            descriptor: r.get(19)?,
+            caption: r.get(20)?,
+            filename: r.get(21)?,
+            mime_type: r.get(22)?,
+            path: r.get(23)?,
+            file_id: r.get(24)?,
+            album_id: r.get(25)?,
+            scope: r.get(26)?,
+            author_id: r.get(27)?,
+            width: r.get(28)?,
+            height: r.get(29)?,
+            duration_ms: r.get(30)?,
+            size_bytes: r.get(31)?,
+            seen_count: r.get(32)?,
+            created_at: r.get(33)?,
+            last_seen_at: r.get(34)?,
         }),
         None => None,
     };
@@ -1703,6 +1860,8 @@ fn row_claim_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
         r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
         media,
         parse_flags(&flags).iter().any(|f| f == "decay_demoted"),
+        r.get(14)?,
+        r.get(15)?,
     ))
 }
 
@@ -1724,11 +1883,31 @@ fn placeholders(vis: &[String]) -> String {
     vis.iter().map(|_| "?").collect::<Vec<_>>().join(",")
 }
 
-fn claim_status_filter(include_superseded: bool) -> &'static str {
-    if include_superseded {
-        "c.status IN ('active','superseded')"
+#[derive(Clone, Copy, Default)]
+struct SearchOpts {
+    include_superseded: bool,
+    as_of: Option<i64>,
+    include_forgotten: bool,
+}
+
+fn claim_status_filter(opts: &SearchOpts) -> String {
+    if let Some(as_of) = opts.as_of {
+        let statuses = if opts.include_forgotten {
+            "'active','superseded','forgotten'"
+        } else {
+            "'active','superseded'"
+        };
+        // Validity window filter in SQL, before ranking: valid at
+        // as_of means begun (valid_from, else recorded) and not yet
+        // ended. Forgotten rows only enter explicit history recall.
+        format!(
+            "c.status IN ({statuses}) AND COALESCE(c.valid_from, c.recorded_at) <= {as_of} \
+             AND (c.valid_to IS NULL OR c.valid_to > {as_of})"
+        )
+    } else if opts.include_superseded {
+        "c.status IN ('active','superseded')".to_string()
     } else {
-        "c.status = 'active'"
+        "c.status = 'active'".to_string()
     }
 }
 
@@ -1744,17 +1923,24 @@ fn query_candidates(
         .unwrap_or_default()
 }
 
+fn query_candidates_claims(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<Claim> {
+    let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+    stmt.query_map(args, row_claim)
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
+
 /// FTS5 lexical candidates per kind, scope and status filtered in the
 /// join, BM25-ordered so the candidate cap keeps the strongest.
 fn lexical_candidates(
     conn: &Connection,
     vis: &[String],
-    include_superseded: bool,
+    opts: &SearchOpts,
     fts_q: &str,
     limit_each: usize,
 ) -> Vec<Candidate> {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     let lim = limit_each as i64;
     let mut out = Vec::new();
     let sql = format!(
@@ -1788,11 +1974,11 @@ fn lexical_candidates(
 fn entity_candidates(
     conn: &Connection,
     vis: &[String],
-    include_superseded: bool,
+    opts: &SearchOpts,
     key: &str,
 ) -> Vec<Candidate> {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     let pattern = format!(
         "%{}%",
         key.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
@@ -1829,12 +2015,12 @@ fn entity_candidates(
 fn fetch_candidate(
     conn: &Connection,
     vis: &[String],
-    include_superseded: bool,
+    opts: &SearchOpts,
     kind: &str,
     id: &str,
 ) -> Option<Candidate> {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     let mut args: Vec<&dyn rusqlite::ToSql> = vec![&id];
     for s in vis { args.push(s); }
     match kind {
@@ -1864,12 +2050,12 @@ fn fetch_candidate(
 fn missing_vector_candidates(
     conn: &Connection,
     vis: &[String],
-    include_superseded: bool,
+    opts: &SearchOpts,
     model: &str,
     cap: usize,
 ) -> Vec<Candidate> {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     let lim = cap as i64;
     let mut out = Vec::new();
     let sql = format!(
@@ -1909,9 +2095,9 @@ fn missing_vector_candidates(
 }
 
 /// Document count and average field token length inside visible scopes.
-fn corpus_stats(conn: &Connection, vis: &[String], include_superseded: bool) -> (usize, f64) {
+fn corpus_stats(conn: &Connection, vis: &[String], opts: &SearchOpts) -> (usize, f64) {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     // Token approximation: words are space-separated in stored prose.
     let queries = [
         format!(
@@ -1947,9 +2133,9 @@ fn corpus_stats(conn: &Connection, vis: &[String], include_superseded: bool) -> 
 }
 
 /// Documents containing a term, inside visible scopes only.
-fn term_df(conn: &Connection, vis: &[String], include_superseded: bool, term: &str) -> usize {
+fn term_df(conn: &Connection, vis: &[String], opts: &SearchOpts, term: &str) -> usize {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     let fts_q = format!("\"{}\"", term.replace('"', ""));
     let queries = [
         format!(
@@ -1977,9 +2163,9 @@ fn term_df(conn: &Connection, vis: &[String], include_superseded: bool, term: &s
 }
 
 /// Documents containing an entity key verbatim, inside visible scopes.
-fn entity_df(conn: &Connection, vis: &[String], include_superseded: bool, key: &str) -> usize {
+fn entity_df(conn: &Connection, vis: &[String], opts: &SearchOpts, key: &str) -> usize {
     let ph = placeholders(vis);
-    let status = claim_status_filter(include_superseded);
+    let status = claim_status_filter(opts);
     let pattern = format!(
         "%{}%",
         key.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
@@ -2033,6 +2219,12 @@ pub struct MatchHit {
     /// the harness can reattach the file. Absent for text hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<i64>,
+    pub historical: bool,
+    pub leg: String,
 }
 
 impl Engine {
@@ -2054,7 +2246,7 @@ impl Engine {
         session: Option<&str>,
     ) -> Value {
         let budget = tier_budget(tier);
-        let hits = self.search(query, scope, tier, budget.match_limit * 4, false, session);
+        let hits = self.search(query, scope, tier, budget.match_limit * 4, SearchOpts::default(), session);
         let shown_set: HashSet<&str> = shown.iter().map(|s| s.as_str()).collect();
         let mut picked: Vec<MatchHit> = Vec::new();
         let mut used = 0usize;
@@ -2090,6 +2282,7 @@ impl Engine {
             }
         }
         self.bump_counters(&picked, "usage");
+        self.log_retrieval(&picked, scope, session, "injected");
         let lines: Vec<String> = picked
             .iter()
             .map(|h| {
@@ -2108,6 +2301,7 @@ impl Engine {
             "hits": picked,
             "text": if lines.is_empty() { String::new() } else { format!("## Related memory\n{}", lines.join("\n")) },
             "tokens": used,
+            "shadow_edge_hits": self.take_shadow_edge_hits(),
         })
     }
 
@@ -2116,10 +2310,56 @@ impl Engine {
     /// not an injection), same scope filter before ranking. Returned
     /// hits count as opened, lifting usage demotion.
     pub fn recall(&self, query: &str, scope: &str, tier: &str) -> Value {
+        self.recall_ctx(query, scope, tier, None, false, None)
+    }
+
+    /// As-of recall: what was valid at `as_of` (ms epoch), labelled
+    /// historical with validity windows. Forgotten claims stay out
+    /// unless `history` is explicit, then they return labelled
+    /// forgotten, never as current. Before anything existed: empty.
+    pub fn recall_as_of(&self, query: &str, scope: &str, tier: &str, as_of: i64, history: bool) -> Value {
+        self.recall_ctx(query, scope, tier, Some(as_of), history, None)
+    }
+
+    pub fn recall_ctx(
+        &self,
+        query: &str,
+        scope: &str,
+        tier: &str,
+        as_of: Option<i64>,
+        history: bool,
+        session: Option<&str>,
+    ) -> Value {
         let budget = tier_budget(tier);
-        let hits = self.search(query, scope, tier, budget.recall_limit, true, None);
+        let opts = SearchOpts { include_superseded: true, as_of, include_forgotten: history };
+        let hits = self.search(query, scope, tier, budget.recall_limit, opts, session);
         self.bump_counters(&hits, "opened");
-        json!({ "scope": normalize_scope(scope), "hits": hits })
+        self.log_retrieval(&hits, scope, session, "opened");
+        json!({
+            "scope": normalize_scope(scope),
+            "as_of": as_of,
+            "historical": as_of.is_some(),
+            "hits": hits,
+            "shadow_edge_hits": self.take_shadow_edge_hits(),
+        })
+    }
+
+    /// Preference drift timeline for one key: every version in the
+    /// visible scopes ordered by validity, gaps visible in windows.
+    pub fn timeline(&self, scope: &str, key: &str) -> Value {
+        let vis = visible_scopes(scope);
+        let ph = placeholders(&vis);
+        let sql = format!(
+            "SELECT {CLAIM_COLS} FROM claims WHERE scope IN ({ph}) AND key = ?
+             ORDER BY COALESCE(valid_from, recorded_at) ASC, recorded_at ASC, id ASC"
+        );
+        let mut args: Vec<&dyn rusqlite::ToSql> = vis.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        args.push(&key);
+        let claims = {
+            let c = self.conn.lock().unwrap();
+            query_candidates_claims(&c, &sql, &args)
+        };
+        json!({ "scope": normalize_scope(scope), "key": key, "versions": claims })
     }
 
     /// Hybrid search over claims, notes, and episodes.
@@ -2155,9 +2395,10 @@ impl Engine {
         scope: &str,
         tier: &str,
         limit: usize,
-        include_superseded: bool,
+        opts: SearchOpts,
         session: Option<&str>,
     ) -> Vec<MatchHit> {
+        let include_superseded = opts.include_superseded || opts.as_of.is_some();
         let budget = tier_budget(tier);
         let mut query_tokens = matcher::tokenize(query);
         query_tokens.truncate(64);
@@ -2200,15 +2441,18 @@ impl Engine {
         // in-scope hit through the idf either.
         let (doc_count, avg_len, idfs) = {
             let c = self.conn.lock().unwrap();
-            let stats = corpus_stats(&c, &vis, include_superseded);
+            let stats = corpus_stats(&c, &vis, &opts);
             let mut idfs = HashMap::new();
             for (term, _) in &term_weights {
-                let df = term_df(&c, &vis, include_superseded, term);
+                let df = term_df(&c, &vis, &opts, term);
                 idfs.insert(term.clone(), matcher::idf(stats.0, df));
             }
             (stats.0, stats.1, idfs)
         };
 
+        // Alias expansion before the lock: it reads the alias table.
+        let mut identifier_keys = matcher::query_identifier_keys(query);
+        identifier_keys.extend(self.alias_expansions(scope, &identifier_keys));
         // Leg 1: lexical FTS candidates, synonym-expanded.
         {
             let c = self.conn.lock().unwrap();
@@ -2217,12 +2461,12 @@ impl Engine {
                 .map(|(term, _)| format!("\"{}\"", term.replace('"', "")))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            for cand in lexical_candidates(&c, &vis, include_superseded, &fts_q, budget.candidate_limit) {
+            for cand in lexical_candidates(&c, &vis, &opts, &fts_q, budget.candidate_limit) {
                 candidates.insert((cand.kind.clone(), cand.id.clone()), cand);
             }
             // Leg 3: entity identifiers FTS tokenization splits apart.
-            for key in matcher::query_identifier_keys(query) {
-                for cand in entity_candidates(&c, &vis, include_superseded, &key) {
+            for key in &identifier_keys {
+                for cand in entity_candidates(&c, &vis, &opts, key) {
                     candidates
                         .entry((cand.kind.clone(), cand.id.clone()))
                         .or_insert(cand);
@@ -2241,7 +2485,11 @@ impl Engine {
                     "claim" => (
                         "JOIN claims p ON p.id = v.id",
                         "p.scope",
-                        if include_superseded {
+                        if opts.as_of.is_some() {
+                            // Window filter applied on fetch; vectors
+                            // of forgotten rows are deleted at forget.
+                            " AND p.status IN ('active','superseded')"
+                        } else if include_superseded {
                             " AND p.status IN ('active','superseded')"
                         } else {
                             " AND p.status = 'active'"
@@ -2300,7 +2548,7 @@ impl Engine {
         // and newest first, then scored in this same pass.
         let missing = {
             let c = self.conn.lock().unwrap();
-            missing_vector_candidates(&c, &vis, include_superseded, &model, budget.backfill_limit)
+            missing_vector_candidates(&c, &vis, &opts, &model, budget.backfill_limit)
         };
         for cand in missing {
             let key = (cand.kind.clone(), cand.id.clone());
@@ -2343,19 +2591,45 @@ impl Engine {
         if !semantic_only.is_empty() {
             let c = self.conn.lock().unwrap();
             for (kind, id) in semantic_only {
-                if let Some(cand) = fetch_candidate(&c, &vis, include_superseded, &kind, &id) {
+                if let Some(cand) = fetch_candidate(&c, &vis, &opts, &kind, &id) {
                     candidates.insert((kind, id), cand);
                 }
             }
         }
 
+        // Explicit history: forgotten rows have no FTS or vectors
+        // (deleted at forget), so fetch window-valid forgotten claims
+        // directly, scope-filtered, bounded. Scoring gates them like
+        // any lexical candidate; status label rides the hit.
+        if opts.as_of.is_some() && opts.include_forgotten {
+            let c = self.conn.lock().unwrap();
+            let ph = placeholders(&vis);
+            let status = claim_status_filter(&opts);
+            let sql = format!(
+                "SELECT {CLAIM_CAND_COLS} FROM claims c {CLAIM_MEDIA_JOIN}
+                 WHERE c.scope IN ({ph}) AND {status} AND c.status='forgotten'
+                 ORDER BY c.recorded_at DESC LIMIT 200"
+            );
+            let args: Vec<&dyn rusqlite::ToSql> = vis.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            for cand in query_candidates(&c, &sql, &args, row_claim_candidate) {
+                candidates.entry((cand.kind.clone(), cand.id.clone())).or_insert(cand);
+            }
+        }
+        // Temporal window for notes/episodes (claims filtered in SQL):
+        // nothing recorded after as_of may surface in as-of recall.
+        if let Some(as_of) = opts.as_of {
+            candidates.retain(|_, cand| cand.kind == "claim" || cand.recorded_at <= as_of);
+            cosines.retain(|key, _| candidates.contains_key(key));
+        }
+
         // Score and gate. First pass computes lexical evidence and the
         // guard-passing cosine per candidate; admission needs the best
         // in-scope cosine (relative drop-off), so it runs second.
-        let query_entity_keys = matcher::query_entity_keys(query);
+        let mut query_entity_keys = matcher::query_entity_keys(query);
+        query_entity_keys.extend(self.alias_expansions(scope, &query_entity_keys));
         let mut entity_df_cache: HashMap<String, usize> = HashMap::new();
         let now = now_ms();
-        let mut pending: Vec<(Candidate, f64, bool, Option<f64>)> = Vec::new();
+        let mut pending: Vec<(Candidate, f64, bool, Option<f64>, bool)> = Vec::new();
         let mut top_cosine = f64::MIN;
         for cand in candidates.into_values() {
             let key = (cand.kind.clone(), cand.id.clone());
@@ -2425,7 +2699,7 @@ impl Engine {
                 }
                 let df = *entity_df_cache.entry(entity_key.clone()).or_insert_with(|| {
                     let c = self.conn.lock().unwrap();
-                    entity_df(&c, &vis, include_superseded, entity_key)
+                    entity_df(&c, &vis, &opts, entity_key)
                 });
                 if matcher::entity_is_rare(df, doc_count) {
                     entity = true;
@@ -2458,11 +2732,11 @@ impl Engine {
                 raw >= matcher::MIN_MATCH_SCORE
                     && matcher::lexical_gate(evidence.len(), entity, bigram, single, lexical)
             };
-            pending.push((cand, raw, lexical_admitted, cosine));
+            pending.push((cand, raw, lexical_admitted, cosine, entity));
         }
 
         let mut hits: Vec<(MatchHit, bool)> = Vec::new();
-        for (cand, raw, lexical_admitted, cosine) in pending {
+        for (cand, raw, lexical_admitted, cosine, entity_hit) in pending {
             // Semantic admission: at or above the surface floor, within
             // the relative drop-off of the best in-scope cosine when it
             // has no lexical admission of its own, and (match mode) on
@@ -2503,6 +2777,25 @@ impl Engine {
                     score *= matcher::SAME_SESSION_BOOST;
                 }
             }
+            // Ranking feedback: bounded multiplier from retrieval
+            // outcomes. Shadow mode computes and logs, score stands.
+            let feedback = self.feedback_multiplier(&cand.scope, &cand.kind, &cand.id, &cand.display_kind);
+            if self.leg_modes().2 == "active" {
+                score *= feedback;
+            } else if (feedback - 1.0).abs() > 0.001 {
+                self.shadow_log("feedback", &cand.scope, &json!({
+                    "memory_kind": cand.kind, "memory_id": cand.id,
+                    "multiplier": feedback, "score": score,
+                }));
+            }
+            let leg = if entity_hit {
+                "entity"
+            } else if !lexical_admitted {
+                "semantic"
+            } else {
+                "lexical"
+            }
+            .to_string();
             hits.push((
                 MatchHit {
                     id: cand.id,
@@ -2518,6 +2811,10 @@ impl Engine {
                     lexical_score: raw,
                     recorded_at: cand.recorded_at,
                     media: cand.media,
+                    valid_from: cand.valid_from,
+                    valid_to: cand.valid_to,
+                    historical: opts.as_of.is_some(),
+                    leg,
                 },
                 !lexical_admitted,
             ));
@@ -2573,6 +2870,123 @@ impl Engine {
                 }
             });
         }
+        // Context linker: one hop from top-3 direct seeds. Edge hits
+        // score below the weakest direct hit, so they fill budget and
+        // never displace direct evidence. Shadow mode logs and
+        // reports them without touching injection.
+        {
+            let direct_ids: HashSet<String> = hits.iter().map(|(h, _)| h.id.clone()).collect();
+            let weakest_direct = hits.last().map(|(h, _)| h.score).unwrap_or(0.0);
+            let seeds: Vec<(String, String, String, f64)> = hits
+                .iter()
+                .take(3)
+                .map(|(h, _)| {
+                    let kind = if h.kind.starts_with("note:") {
+                        "note"
+                    } else if h.kind == "episode" {
+                        "episode"
+                    } else {
+                        "claim"
+                    };
+                    (kind.to_string(), h.id.clone(), h.scope.clone(), h.score)
+                })
+                .collect();
+            let mut edge_hits: Vec<MatchHit> = Vec::new();
+            if !seeds.is_empty() {
+                let neighbours: Vec<(String, String, String, f64, String)> = {
+                    let c = self.conn.lock().unwrap();
+                    let ph = placeholders(&vis);
+                    let mut out = Vec::new();
+                    for (kind, id, _scope, seed_score) in &seeds {
+                        let sql = format!(
+                            "SELECT to_kind, to_id, scope, weight, edge_type FROM memory_edges
+                             WHERE scope IN ({ph}) AND from_kind=? AND from_id=?
+                             ORDER BY weight DESC LIMIT 8"
+                        );
+                        let mut args: Vec<&dyn rusqlite::ToSql> =
+                            vis.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+                        args.push(kind);
+                        args.push(id);
+                        if let Ok(mut stmt) = c.prepare(&sql) {
+                            if let Ok(rows) = stmt.query_map(args.as_slice(), |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, f64>(3)?,
+                                    r.get::<_, String>(4)?,
+                                ))
+                            }) {
+                                for (tk, tid, sc, w, et) in rows.filter_map(|r| r.ok()) {
+                                    if !direct_ids.contains(&tid) {
+                                        out.push((tk, tid, sc, (*seed_score * 0.5 * w.min(1.5)).min(weakest_direct * 0.99), et));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+                let mut seen_edge: HashSet<String> = HashSet::new();
+                let c = self.conn.lock().unwrap();
+                for (tk, tid, _sc, score, _et) in neighbours {
+                    if !seen_edge.insert(tid.clone()) {
+                        continue;
+                    }
+                    // Neighbour rechecked for scope and status/window
+                    // in SQL; superseded neighbours only in archive
+                    // or as-of recall, forgotten never.
+                    if let Some(cand) = fetch_candidate(&c, &vis, &opts, &tk, &tid) {
+                        if cand.status == "forgotten" {
+                            continue;
+                        }
+                        edge_hits.push(MatchHit {
+                            id: cand.id,
+                            kind: cand.display_kind,
+                            text: cand.text,
+                            scope: cand.scope,
+                            status: cand.status,
+                            score,
+                            source: cand.source,
+                            session: cand.session,
+                            author_id: cand.author_id,
+                            cosine: None,
+                            lexical_score: 0.0,
+                            recorded_at: cand.recorded_at,
+                            media: cand.media,
+                            valid_from: cand.valid_from,
+                            valid_to: cand.valid_to,
+                            historical: opts.as_of.is_some(),
+                            leg: "edge".to_string(),
+                        });
+                    }
+                }
+            }
+            if !edge_hits.is_empty() {
+                if self.leg_modes().0 == "active" {
+                    for hit in edge_hits {
+                        hits.push((hit, false));
+                    }
+                    hits.sort_by(|a, b| {
+                        b.0.score
+                            .partial_cmp(&a.0.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(b.0.recorded_at.cmp(&a.0.recorded_at))
+                            .then(a.0.id.cmp(&b.0.id))
+                    });
+                } else {
+                    let payload: Vec<Value> = edge_hits
+                        .iter()
+                        .map(|h| json!({ "id": h.id, "kind": h.kind, "scope": h.scope, "score": h.score }))
+                        .collect();
+                    self.shadow_log("edge", scope, &json!({ "would_add": payload }));
+                    *self.shadow_edge_hits.lock().unwrap() = edge_hits
+                        .iter()
+                        .map(|h| serde_json::to_value(h).unwrap_or(json!(null)))
+                        .collect();
+                }
+            }
+        }
         hits.truncate(limit);
         hits.into_iter().map(|(hit, _)| hit).collect()
     }
@@ -2592,6 +3006,165 @@ impl Engine {
                 params![hit.id],
             );
         }
+    }
+
+    /// Retrieval outcome log: IDs and scores only, never query text.
+    fn log_retrieval(&self, hits: &[MatchHit], scope: &str, session: Option<&str>, outcome: &str) {
+        let c = self.conn.lock().unwrap();
+        for (rank, hit) in hits.iter().enumerate() {
+            let kind = if hit.kind.starts_with("note:") {
+                "note"
+            } else if hit.kind == "episode" {
+                "episode"
+            } else {
+                "claim"
+            };
+            let _ = c.execute(
+                "INSERT INTO retrieval_events(scope, session, memory_kind, memory_id, leg, rank, score, outcome, at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![hit.scope, session, kind, hit.id, hit.leg, rank as i64, hit.score, outcome, now_ms()],
+            );
+        }
+        let _ = scope;
+        drop(c);
+        // Co-retrieved edges: memories injected/opened together in
+        // one scope strengthen their link. Bounded pairs.
+        if hits.len() >= 2 {
+            let boost = if outcome == "opened" { 0.15 } else { 0.05 };
+            for i in 0..hits.len().min(6) {
+                for j in (i + 1)..hits.len().min(6) {
+                    if hits[i].scope != hits[j].scope {
+                        continue;
+                    }
+                    let kind_of = |h: &MatchHit| {
+                        if h.kind.starts_with("note:") { "note" } else if h.kind == "episode" { "episode" } else { "claim" }
+                    };
+                    self.upsert_edge(
+                        &hits[i].scope,
+                        kind_of(&hits[i]), &hits[i].id,
+                        kind_of(&hits[j]), &hits[j].id,
+                        "co_retrieved", boost,
+                    );
+                }
+            }
+        }
+    }
+
+    fn take_shadow_edge_hits(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.shadow_edge_hits.lock().unwrap())
+    }
+
+    fn upsert_edge(&self, scope: &str, fk: &str, fid: &str, tk: &str, tid: &str, edge_type: &str, weight: f64) {
+        if fid == tid && fk == tk {
+            return;
+        }
+        let now = now_ms();
+        let c = self.conn.lock().unwrap();
+        for (a_k, a_id, b_k, b_id) in [(fk, fid, tk, tid), (tk, tid, fk, fid)] {
+            let _ = c.execute(
+                "INSERT INTO memory_edges(scope, from_kind, from_id, to_kind, to_id, edge_type, weight, hits, first_seen_at, last_seen_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?8)
+                 ON CONFLICT(scope, from_kind, from_id, to_kind, to_id, edge_type) DO UPDATE SET
+                   weight = MIN(2.0, weight + ?7), hits = hits + 1, last_seen_at = ?8",
+                params![scope, a_k, a_id, b_k, b_id, edge_type, weight, now],
+            );
+        }
+    }
+
+    fn set_edge(&self, scope: &str, fk: &str, fid: &str, tk: &str, tid: &str, edge_type: &str, weight: f64) {
+        if fid == tid && fk == tk {
+            return;
+        }
+        let now = now_ms();
+        let c = self.conn.lock().unwrap();
+        for (a_k, a_id, b_k, b_id) in [(fk, fid, tk, tid), (tk, tid, fk, fid)] {
+            let _ = c.execute(
+                "INSERT INTO memory_edges(scope, from_kind, from_id, to_kind, to_id, edge_type, weight, hits, first_seen_at, last_seen_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?8)
+                 ON CONFLICT(scope, from_kind, from_id, to_kind, to_id, edge_type) DO UPDATE SET
+                   weight = MAX(weight, ?7), last_seen_at = ?8",
+                params![scope, a_k, a_id, b_k, b_id, edge_type, weight, now],
+            );
+        }
+    }
+
+    /// Bounded feedback multiplier in [0.85, 1.15]. Corrected is a
+    /// strong negative, opened/cited positive, repeated injection
+    /// without opening a weak negative. Constraints, rules, and
+    /// corrections are exempt from demotion.
+    fn feedback_multiplier(&self, scope: &str, kind: &str, id: &str, display_kind: &str) -> f64 {
+        let (injected, opened, cited, corrected): (i64, i64, i64, i64) = {
+            let c = self.conn.lock().unwrap();
+            c.query_row(
+                "SELECT
+                   SUM(outcome='injected'), SUM(outcome='opened'),
+                   SUM(outcome='cited'), SUM(outcome='corrected')
+                 FROM retrieval_events WHERE scope=?1 AND memory_kind=?2 AND memory_id=?3",
+                params![scope, kind, id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .unwrap_or((0, 0, 0, 0))
+        };
+        let mut mult = 1.0
+            + 0.03 * (opened + cited).min(5) as f64
+            - 0.10 * corrected.min(2) as f64;
+        let ignored = (injected - opened - cited).max(0);
+        if ignored >= 5 {
+            mult -= 0.02 * ((ignored / 5).min(3)) as f64;
+        }
+        let mult = mult.clamp(0.85, 1.15);
+        if matches!(display_kind, "constraint" | "rule" | "correction") && mult < 1.0 {
+            1.0
+        } else {
+            mult
+        }
+    }
+
+    /// Record a retrieval outcome from the harness: cited, opened,
+    /// or corrected. Scope-checked against the stored memory.
+    pub fn feedback(&self, scope: &str, memory_id: &str, outcome: &str, session: Option<&str>) -> Value {
+        let outcome = match outcome {
+            "cited" | "opened" | "corrected" => outcome,
+            _ => return json!({ "ok": false, "error": "outcome must be cited, opened, or corrected" }),
+        };
+        let vis = visible_scopes(scope);
+        let found: Option<(String, String)> = {
+            let c = self.conn.lock().unwrap();
+            let ph = placeholders(&vis);
+            let mut out = None;
+            for (kind, table) in [("claim", "claims"), ("note", "notes"), ("episode", "episodes")] {
+                let sql = format!("SELECT scope FROM {table} WHERE id=? AND scope IN ({ph})");
+                let mut args: Vec<&dyn rusqlite::ToSql> = vec![&memory_id];
+                for v in &vis { args.push(v); }
+                if let Ok(sc) = c.query_row(&sql, args.as_slice(), |r| r.get::<_, String>(0)) {
+                    out = Some((kind.to_string(), sc));
+                    break;
+                }
+            }
+            out
+        };
+        let Some((kind, mem_scope)) = found else {
+            return json!({ "ok": false, "error": "memory not found in visible scopes" });
+        };
+        {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "INSERT INTO retrieval_events(scope, session, memory_kind, memory_id, leg, rank, score, outcome, at)
+                 VALUES(?1,?2,?3,?4,'feedback',0,0,?5,?6)",
+                params![mem_scope, session, kind, memory_id, outcome, now_ms()],
+            );
+        }
+        if outcome == "corrected" && kind == "claim" {
+            self.set_claim_flag(memory_id, "contradiction", true);
+        }
+        json!({ "ok": true, "memory_kind": kind, "memory_id": memory_id, "outcome": outcome })
     }
 
     // ── vectors ─────────────────────────────────────────────────────
@@ -2653,7 +3226,7 @@ impl Engine {
             if scopes.is_empty() {
                 return 0;
             }
-            missing_vector_candidates(&c, &scopes, true, &model, cap)
+            missing_vector_candidates(&c, &scopes, &SearchOpts { include_superseded: true, ..Default::default() }, &model, cap)
         };
         let mut done = 0;
         for cand in missing {
@@ -3605,6 +4178,393 @@ impl Engine {
         })
     }
 
+    // ── entity aliases ──────────────────────────────────────────────
+
+    fn alias_key(raw: &str) -> String {
+        raw.trim().trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+    }
+
+    fn upsert_alias(&self, scope: &str, canonical: &str, alias: &str, status: &str, session: Option<&str>) {
+        let canonical = Self::alias_key(canonical);
+        let alias = Self::alias_key(alias);
+        if canonical.len() < 2 || alias.len() < 2 || canonical == alias {
+            return;
+        }
+        let now = now_ms();
+        let entity_id = fnv64(&format!("entity|{scope}|{canonical}"));
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "INSERT INTO entities(id, scope, canonical, kind, created_at, updated_at) VALUES(?1,?2,?3,'unknown',?4,?4)
+             ON CONFLICT(scope, canonical) DO UPDATE SET updated_at=?4",
+            params![entity_id, scope, canonical, now],
+        );
+        // Rejected pairs stay rejected; confirmed never downgrades.
+        let _ = c.execute(
+            "INSERT INTO entity_aliases(scope, alias_key, entity_id, status, evidence, first_seen_at, last_seen_at)
+             VALUES(?1,?2,?3,?4,1,?5,?5)
+             ON CONFLICT(scope, alias_key) DO UPDATE SET
+               entity_id = CASE WHEN status='rejected' THEN entity_id ELSE ?3 END,
+               status = CASE WHEN status='rejected' THEN 'rejected'
+                             WHEN status='confirmed' THEN 'confirmed'
+                             ELSE ?4 END,
+               evidence = evidence + 1, last_seen_at = ?5",
+            params![scope, alias, entity_id, status, now],
+        );
+        if let Some(session) = session.filter(|x| !x.trim().is_empty()) {
+            let _ = c.execute(
+                "INSERT OR IGNORE INTO alias_evidence(scope, alias_key, session) VALUES(?1,?2,?3)",
+                params![scope, alias, session],
+            );
+        }
+    }
+
+    /// Explicit alias control from harness/user: confirm or reject.
+    pub fn alias_control(&self, scope: &str, canonical: &str, alias: &str, action: &str) -> Value {
+        let scope = normalize_scope(scope);
+        match action {
+            "confirm" => {
+                self.upsert_alias(&scope, canonical, alias, "confirmed", None);
+                // upsert preserves rejected; explicit confirm overrides.
+                let c = self.conn.lock().unwrap();
+                let _ = c.execute(
+                    "UPDATE entity_aliases SET status='confirmed' WHERE scope=?1 AND alias_key=?2",
+                    params![scope, Self::alias_key(alias)],
+                );
+                json!({ "ok": true, "status": "confirmed", "canonical": Self::alias_key(canonical), "alias": Self::alias_key(alias), "scope": scope })
+            }
+            "reject" => {
+                self.upsert_alias(&scope, canonical, alias, "candidate", None);
+                let c = self.conn.lock().unwrap();
+                let _ = c.execute(
+                    "UPDATE entity_aliases SET status='rejected' WHERE scope=?1 AND alias_key=?2",
+                    params![scope, Self::alias_key(alias)],
+                );
+                json!({ "ok": true, "status": "rejected", "canonical": Self::alias_key(canonical), "alias": Self::alias_key(alias), "scope": scope })
+            }
+            _ => json!({ "ok": false, "error": "action must be confirm or reject" }),
+        }
+    }
+
+    /// Confirmed-alias expansion for query entity keys, visible
+    /// scopes only. Shadow mode logs what would expand, returns
+    /// nothing, so injection is unchanged until the precision gate.
+    fn alias_expansions(&self, scope: &str, keys: &[String]) -> Vec<String> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let vis = visible_scopes(scope);
+        let ph = placeholders(&vis);
+        let rows: Vec<(String, String)> = {
+            let c = self.conn.lock().unwrap();
+            let sql = format!(
+                "SELECT a.alias_key, e.canonical FROM entity_aliases a
+                 JOIN entities e ON e.id = a.entity_id
+                 WHERE a.scope IN ({ph}) AND a.status='confirmed'"
+            );
+            let args: Vec<&dyn rusqlite::ToSql> = vis.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = c.prepare(&sql) {
+                if let Ok(r) = stmt.query_map(args.as_slice(), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    out = r.filter_map(|x| x.ok()).collect();
+                }
+            }
+            out
+        };
+        let key_set: HashSet<&str> = keys.iter().map(|k| k.as_str()).collect();
+        let mut expanded: Vec<String> = Vec::new();
+        for (alias, canonical) in rows {
+            if key_set.contains(alias.as_str()) && !expanded.contains(&canonical) {
+                expanded.push(canonical.clone());
+            }
+            if key_set.contains(canonical.as_str()) && !expanded.contains(&alias) {
+                expanded.push(alias);
+            }
+        }
+        if expanded.is_empty() {
+            return Vec::new();
+        }
+        if self.leg_modes().1 == "active" {
+            expanded
+        } else {
+            self.shadow_log("alias", scope, &json!({ "would_expand": expanded }));
+            Vec::new()
+        }
+    }
+
+    /// Deterministic alias curation: explicit "also known as" claims
+    /// confirm; near-identical entity keys co-occurring across
+    /// sessions become candidates, promoted at 3+ sessions with no
+    /// conflicting confirmed alias. No fuzzy person merge on sight.
+    fn curator_aliases(&self) -> Value {
+        let claims = self.claims_where("WHERE status='active' ORDER BY id LIMIT 2000", params![]);
+        let mut confirmed = 0usize;
+        // Explicit statements.
+        for cl in &claims {
+            let lower = cl.text.to_lowercase();
+            for marker in ["also known as", "a.k.a.", " aka "] {
+                if let Some(pos) = lower.find(marker) {
+                    let before: Vec<&str> = cl.text[..pos].split_whitespace().collect();
+                    let after: Vec<&str> = cl.text[pos + marker.len()..].split_whitespace().collect();
+                    if let (Some(canon), Some(alias)) = (before.last(), after.first()) {
+                        self.upsert_alias(&cl.scope, canon, alias, "confirmed", cl.session.as_deref());
+                        confirmed += 1;
+                    }
+                }
+            }
+        }
+        // Candidate pairs: entity keys per scope with session evidence.
+        let mut key_sessions: HashMap<(String, String), HashSet<String>> = HashMap::new();
+        let mut key_claims: HashMap<(String, String), usize> = HashMap::new();
+        for cl in &claims {
+            for key in matcher::doc_entities(&[cl.text.as_str()]) {
+                if key.len() < 5 {
+                    continue;
+                }
+                let pair = (cl.scope.clone(), key);
+                *key_claims.entry(pair.clone()).or_insert(0) += 1;
+                if let Some(session) = &cl.session {
+                    key_sessions.entry(pair).or_default().insert(session.clone());
+                }
+            }
+        }
+        let mut keys: Vec<(String, String)> = key_claims.keys().cloned().collect();
+        keys.sort();
+        fn edit_distance(a: &str, b: &str) -> usize {
+            let a: Vec<char> = a.chars().collect();
+            let b: Vec<char> = b.chars().collect();
+            let mut prev: Vec<usize> = (0..=b.len()).collect();
+            for i in 1..=a.len() {
+                let mut cur = vec![i];
+                for j in 1..=b.len() {
+                    cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1])));
+                }
+                prev = cur;
+            }
+            prev[b.len()]
+        }
+        let mut candidates = 0usize;
+        let mut promoted = 0usize;
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                let (scope_a, a) = &keys[i];
+                let (scope_b, b) = &keys[j];
+                if scope_a != scope_b {
+                    continue;
+                }
+                let near = (a.starts_with(b.as_str()) || b.starts_with(a.as_str()))
+                    && a.len().abs_diff(b.len()) <= 3
+                    || edit_distance(a, b) <= 2;
+                if !near {
+                    continue;
+                }
+                let (canonical, alias) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+                let sessions: HashSet<String> = key_sessions
+                    .get(&(scope_a.clone(), alias.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+                    .union(
+                        &key_sessions
+                            .get(&(scope_a.clone(), canonical.clone()))
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                    .cloned()
+                    .collect();
+                // Conflict: alias already confirmed to another entity.
+                let conflict: bool = {
+                    let c = self.conn.lock().unwrap();
+                    c.query_row(
+                        "SELECT COUNT(*) FROM entity_aliases a JOIN entities e ON e.id=a.entity_id
+                         WHERE a.scope=?1 AND a.alias_key=?2 AND a.status='confirmed' AND e.canonical<>?3",
+                        params![scope_a, alias, canonical],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                        > 0
+                };
+                if conflict {
+                    continue;
+                }
+                let status = if sessions.len() >= 3 { "confirmed" } else { "candidate" };
+                for session in &sessions {
+                    self.upsert_alias(scope_a, canonical, alias, status, Some(session));
+                }
+                if sessions.is_empty() {
+                    self.upsert_alias(scope_a, canonical, alias, status, None);
+                }
+                if status == "confirmed" {
+                    promoted += 1;
+                } else {
+                    candidates += 1;
+                }
+            }
+        }
+        json!({ "explicit_confirmed": confirmed, "candidates": candidates, "promoted": promoted })
+    }
+
+    // ── context linker edges ────────────────────────────────────────
+
+    /// Build deterministic edges in consolidate: supersedes,
+    /// same_key, co_session (degree-capped), co_entity (rare keys).
+    /// Then decay co_retrieved, prune orphans and excess degree.
+    /// Edges never join scopes: every row carries one scope and both
+    /// endpoints live in it (shared endpoints carry shared scope).
+    fn curator_edges(&self) -> Value {
+        let claims = self.claims_where(
+            "WHERE status IN ('active','superseded') ORDER BY recorded_at DESC, id ASC LIMIT 2000",
+            params![],
+        );
+        let mut built = 0usize;
+        // supersedes + same_key
+        let mut by_key: HashMap<(String, String), Vec<&Claim>> = HashMap::new();
+        for cl in &claims {
+            if let Some(links) = &cl.supersedes {
+                for old in links.split(',').filter(|x| !x.is_empty()) {
+                    self.set_edge(&cl.scope, "claim", &cl.id, "claim", old, "supersedes", 1.0);
+                    built += 1;
+                }
+            }
+            if let Some(key) = &cl.key {
+                by_key.entry((cl.scope.clone(), key.clone())).or_default().push(cl);
+            }
+        }
+        for group in by_key.values() {
+            for i in 0..group.len().min(9) {
+                for j in (i + 1)..group.len().min(9) {
+                    self.set_edge(&group[i].scope, "claim", &group[i].id, "claim", &group[j].id, "same_key", 0.9);
+                    built += 1;
+                }
+            }
+        }
+        // co_session: pair each claim with the session's
+        // highest-confidence claims, max degree 8 per claim.
+        let session_claims: Vec<(String, String, String, f64)> = {
+            let c = self.conn.lock().unwrap();
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT cs.session, c.id, c.scope, c.confidence FROM claim_sessions cs
+                 JOIN claims c ON c.id = cs.claim_id WHERE c.status='active'
+                 ORDER BY cs.session, c.confidence DESC, c.id ASC LIMIT 4000",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?))
+                }) {
+                    out = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+            out
+        };
+        let mut by_session: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for (session, id, scope, _conf) in session_claims {
+            by_session.entry((scope, session)).or_default().push(id);
+        }
+        for ((scope, _session), ids) in &by_session {
+            let anchors: Vec<&String> = ids.iter().take(4).collect();
+            for id in ids.iter().take(64) {
+                for anchor in &anchors {
+                    if *anchor != id {
+                        self.set_edge(scope, "claim", id, "claim", anchor, "co_session", 0.6);
+                        built += 1;
+                    }
+                }
+            }
+        }
+        // co_entity: rare entity keys shared by active claims.
+        let active: Vec<&Claim> = claims.iter().filter(|c| c.status == "active").collect();
+        let mut entity_docs: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for cl in &active {
+            for key in matcher::doc_entities(&[cl.text.as_str()]) {
+                entity_docs.entry((cl.scope.clone(), key)).or_default().push(cl.id.clone());
+            }
+        }
+        let doc_count = active.len().max(1);
+        for ((scope, key), ids) in &entity_docs {
+            if !matcher::entity_is_rare(ids.len(), doc_count) || ids.len() < 2 {
+                continue;
+            }
+            let _ = key;
+            for i in 0..ids.len().min(9) {
+                for j in (i + 1)..ids.len().min(9) {
+                    self.set_edge(scope, "claim", &ids[i], "claim", &ids[j], "co_entity", 0.8);
+                    built += 1;
+                }
+            }
+        }
+        // Decay co_retrieved by age, prune orphans, cap degree.
+        let now = now_ms();
+        let pruned = {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE memory_edges SET weight = weight * 0.95
+                 WHERE edge_type='co_retrieved' AND last_seen_at < ?1",
+                params![now - 7 * 86_400_000],
+            );
+            let mut n = 0usize;
+            for sql in [
+                "DELETE FROM memory_edges WHERE weight < 0.2",
+                "DELETE FROM memory_edges WHERE from_kind='claim' AND from_id NOT IN (SELECT id FROM claims WHERE status IN ('active','superseded'))",
+                "DELETE FROM memory_edges WHERE to_kind='claim' AND to_id NOT IN (SELECT id FROM claims WHERE status IN ('active','superseded'))",
+                "DELETE FROM memory_edges WHERE from_kind='note' AND from_id NOT IN (SELECT id FROM notes)",
+                "DELETE FROM memory_edges WHERE to_kind='note' AND to_id NOT IN (SELECT id FROM notes)",
+                "DELETE FROM memory_edges WHERE from_kind='episode' AND from_id NOT IN (SELECT id FROM episodes)",
+                "DELETE FROM memory_edges WHERE to_kind='episode' AND to_id NOT IN (SELECT id FROM episodes)",
+            ] {
+                n += c.execute(sql, []).unwrap_or(0);
+            }
+            // Degree cap: keep top 16 edges per node.
+            n += c
+                .execute(
+                    "DELETE FROM memory_edges WHERE rowid IN (
+                       SELECT rowid FROM (
+                         SELECT rowid, ROW_NUMBER() OVER (
+                           PARTITION BY scope, from_kind, from_id ORDER BY weight DESC, hits DESC
+                         ) AS rn FROM memory_edges
+                       ) WHERE rn > 16
+                     )",
+                    [],
+                )
+                .unwrap_or(0);
+            n
+        };
+        let total: i64 = {
+            let c = self.conn.lock().unwrap();
+            c.query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0)).unwrap_or(0)
+        };
+        json!({ "built": built, "pruned": pruned, "total": total })
+    }
+
+    /// Retrieval feedback aggregates + retention, for consolidate.
+    fn curator_feedback(&self) -> Value {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "DELETE FROM retrieval_events WHERE at < ?1",
+            params![now_ms() - 90 * 86_400_000],
+        );
+        let _ = c.execute(
+            "DELETE FROM retrieval_events WHERE id NOT IN (SELECT id FROM retrieval_events ORDER BY id DESC LIMIT 20000)",
+            [],
+        );
+        let mut legs = serde_json::Map::new();
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT leg, outcome, COUNT(*) FROM retrieval_events GROUP BY leg, outcome ORDER BY leg, outcome",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            }) {
+                for (leg, outcome, n) in rows.filter_map(|r| r.ok()) {
+                    legs.insert(format!("{leg}/{outcome}"), json!(n));
+                }
+            }
+        }
+        json!({
+            "events": c.query_row("SELECT COUNT(*) FROM retrieval_events", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+            "legs": legs,
+            "mode": self.leg_modes().2,
+        })
+    }
+
     /// Hash-gated deterministic curator, run on idle through the
     /// existing consolidate call. Unchanged content (same day) is a
     /// no-op. Otherwise: exact dedupe, semantic dedupe with
@@ -3679,6 +4639,9 @@ impl Engine {
         // Curator passes, in a fixed order so the result is a
         // function of the stored content, not of timing.
         let semantic_merged = self.curator_semantic_dedupe();
+        let aliases = self.curator_aliases();
+        let edges = self.curator_edges();
+        let feedback = self.curator_feedback();
         let contradictions = self.curator_contradictions();
         let promotion_flags = self.curator_promotion_flags();
         let (decay_demoted, decay_cleared) = self.curator_decay();
@@ -3727,6 +4690,14 @@ impl Engine {
                 "decay_cleared": decay_cleared,
                 "episodes_compressed": episodes_compressed,
                 "compression_bytes_saved": compression_bytes_saved,
+                "aliases": aliases,
+                "edges": edges,
+                "feedback": feedback,
+                "leg_modes": {
+                    "edge": self.leg_modes().0,
+                    "alias": self.leg_modes().1,
+                    "feedback": self.leg_modes().2,
+                },
             },
         })
     }
@@ -3850,6 +4821,7 @@ impl Engine {
                 confidence: v["confidence"].as_f64().unwrap_or(0.8),
                 trust: v["trust"].as_i64().unwrap_or(0),
                 valid_from: v["valid_from"].as_i64(),
+                valid_to: v["valid_to"].as_i64(),
                 recorded_at: v["recorded_at"].as_i64(),
                 id: v["id"].as_str().map(|s| s.to_string()),
                 // Status rides the insert itself: a retired claim
@@ -3945,6 +4917,13 @@ impl Engine {
             "bond_scopes": count("SELECT COUNT(*) FROM bond_docs"),
             "media": count("SELECT COUNT(*) FROM media_refs"),
             "media_active": count("SELECT COUNT(*) FROM media_refs m JOIN claims c ON c.id=m.claim_id WHERE c.status='active'"),
+            "edges": count("SELECT COUNT(*) FROM memory_edges"),
+            "entities": count("SELECT COUNT(*) FROM entities"),
+            "aliases_confirmed": count("SELECT COUNT(*) FROM entity_aliases WHERE status='confirmed'"),
+            "aliases_candidate": count("SELECT COUNT(*) FROM entity_aliases WHERE status='candidate'"),
+            "retrieval_events": count("SELECT COUNT(*) FROM retrieval_events"),
+            "shadow_events": count("SELECT COUNT(*) FROM shadow_events"),
+            "leg_modes": { "edge": self.leg_modes().0, "alias": self.leg_modes().1, "feedback": self.leg_modes().2 },
             "db_path": self.path,
             "protocol": PROTOCOL_VERSION,
         })
@@ -3996,6 +4975,14 @@ impl Engine {
                 "promotion_candidate_episodes": c.query_row("SELECT COUNT(*) FROM episodes WHERE curator_flags LIKE '%promotion_candidate%'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
             },
             "episodes": c.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+            "next_four": {
+                "edges": c.query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "aliases_confirmed": c.query_row("SELECT COUNT(*) FROM entity_aliases WHERE status='confirmed'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "aliases_candidate": c.query_row("SELECT COUNT(*) FROM entity_aliases WHERE status='candidate'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "retrieval_events": c.query_row("SELECT COUNT(*) FROM retrieval_events", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "shadow_events": c.query_row("SELECT COUNT(*) FROM shadow_events", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "leg_modes": { "edge": self.leg_modes().0, "alias": self.leg_modes().1, "feedback": self.leg_modes().2 },
+            },
             "tiers": [tier_budget("small"), tier_budget("standard"), tier_budget("large")],
         })
     }

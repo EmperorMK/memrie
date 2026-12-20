@@ -1,6 +1,6 @@
 # memrie
 
-[![Version](https://img.shields.io/badge/version-0.7.0-blue)](https://github.com/EmperorMK/memrie)
+[![Version](https://img.shields.io/badge/version-0.8.0-blue)](https://github.com/EmperorMK/memrie)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 
@@ -18,7 +18,7 @@ Install the prebuilt binary (Linux amd64 and arm64):
 The installer reads `releases/latest`, downloads the build for your
 platform, verifies its sha256 against the release manifest, and installs to
 `~/.local/bin/memrie`. Pin a version with
-`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.7.0`, or pass
+`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.8.0`, or pass
 `--no-modify-path` to leave your shell profile alone. There is no macOS
 build yet.
 
@@ -32,7 +32,7 @@ recall fuses SQLite FTS5 BM25 with local semantic vectors, so
 still land:
 
     $ memrie --version
-    memrie 0.7.0
+    memrie 0.8.0
     $ memrie memory semantic --add "User prefers direct answers"
     {
       "id": "1ddc313c3588ccf9"
@@ -164,7 +164,8 @@ for harnesses that want Memrie as their memory engine:
 
 Methods: `hello`, `harvest`, `claim`, `media_put`, `bond`,
 `bond_manual`, `match`, `hot_delta`, `forget`, `recall`,
-`consolidate`, `note`, `note_page`, `notes`, `episode`, `import`,
+`timeline`, `feedback`, `alias`, `consolidate`, `note`,
+`note_page`, `notes`, `episode`, `import`,
 `export`, `stats`, `doctor`. Protocol version is in the `hello`
 result; `media_put` is additive in protocol 1, so older clients are
 unaffected.
@@ -201,6 +202,30 @@ raw text to a verbatim extractive selection of its own sentences,
 capped and deterministic. The `consolidate` result reports every
 merge, contradiction, promotion flag, demotion, and compression;
 `doctor` reports the thresholds and flag counts.
+
+Memory intelligence legs (0.8.0), each deterministic and
+scope-filtered in SQL before ranking. Temporal: claims carry
+`valid_from`/`valid_to` validity windows beside `recorded_at`
+(bitemporal), supersession and forget close the window, `recall`
+with `as_of` answers what was valid then labelled historical
+(forgotten claims only under explicit `history`, labelled
+forgotten), and `timeline` returns one key's versions in validity
+order. Context linker: consolidation builds graph edges
+(supersedes, same_key, co_session, co_entity, co_retrieved) and
+match/recall expand one hop from the top direct seeds, scored
+below the weakest direct hit. Entity aliases: explicit
+"also known as" claims confirm, near-identical keys become
+candidates promoted only after three sessions with no conflict,
+and confirmed aliases expand query entity keys. Ranking feedback:
+retrieval outcomes (injected, opened, cited, corrected) are logged
+by id and score only, never query text, and tune ranking through a
+multiplier clamped to 0.85 to 1.15 with constraints exempt from
+demotion. The edge, alias, and feedback legs ship in shadow mode:
+they log what they would add or change (`shadow_edge_hits` in
+match/recall results, shadow events in `stats`/`doctor`) with zero
+injection change until activated per leg with
+`MEMRIE_EDGE_MODE=active`, `MEMRIE_ALIAS_MODE=active`, or
+`MEMRIE_FEEDBACK_MODE=active` after their soak gates pass.
 
 Typed claims (rule, correction, decision, preference, fact,
 constraint) carry provenance, trust, confidence, and supersession;
@@ -283,7 +308,7 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex. Dedup is by normalized text, so the same fact
   added twice bumps its recall count instead of duplicating.
-- `serve` health reports the binary version (`0.7.0`).
+- `serve` health reports the binary version (`0.8.0`).
 - Rust rewrite of `memrie-cli` 0.2.x. Existing `memrie.db` files open
   as-is: the embeddings table and cache model stamp are additive, and
   stored vectors are stamped by model so swapping embedders rebuilds
