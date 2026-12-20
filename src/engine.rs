@@ -42,6 +42,18 @@ pub const CLAIM_KINDS: &[&str] = &["rule", "correction", "decision", "preference
 const HARD_KINDS: &[&str] = &["rule", "correction", "decision", "constraint"];
 pub const GENERATED_START: &str = "<!-- memrie:generated:start -->";
 pub const GENERATED_END: &str = "<!-- memrie:generated:end -->";
+/// Curator constants (deterministic, no extra model, no cue words).
+/// Semantic dedupe only merges near-identical unkeyed soft claims:
+/// a high cosine floor plus a token-overlap guard, constraints and
+/// other hard kinds excluded, keyed claims left to supersession and
+/// undetermined handling.
+pub const SEMANTIC_DEDUPE_COSINE: f64 = 0.55;
+pub const SEMANTIC_DEDUPE_JACCARD: f64 = 0.35;
+pub const PROMOTION_SESSIONS: i64 = 3;
+pub const DECAY_COLD_DAYS: i64 = 90;
+pub const EPISODE_RAW_CAP_CHARS: usize = 4_000;
+pub const EPISODE_COMPRESSED_CAP_CHARS: usize = 1_600;
+pub const MEDIA_KINDS: &[&str] = &["photo", "voice", "document", "video", "audio", "sticker", "animation", "other"];
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct TierBudget {
@@ -125,6 +137,69 @@ pub struct Claim {
     /// scope whoever authored it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
+    /// Times this claim was restated or merged from a duplicate.
+    pub reinforcement_count: i64,
+    /// Last time the claim was stated, reinforced, or re-sent.
+    pub last_seen_at: i64,
+    /// Deterministic curator flags: contradiction,
+    /// promotion_candidate, decay_demoted.
+    pub curator_flags: Vec<String>,
+    #[serde(skip)]
+    pub norm_hash: String,
+}
+
+/// A media reference attached to a descriptor claim (kind "media").
+/// The descriptor text is the claim text: it is what FTS and the
+/// embedding index search. The file itself never enters context;
+/// match/recall return this ref so the harness can reattach it.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MediaRef {
+    pub claim_id: String,
+    pub media_kind: String,
+    pub content_hash: String,
+    pub descriptor: String,
+    pub caption: Option<String>,
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    /// Local storage path, when the harness keeps the file.
+    pub path: Option<String>,
+    /// Provider file id (for example a Telegram file_id), when known.
+    pub file_id: Option<String>,
+    pub album_id: Option<String>,
+    pub scope: String,
+    pub author_id: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub size_bytes: Option<i64>,
+    pub seen_count: i64,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaInput {
+    pub descriptor: String,
+    pub media_kind: String,
+    pub content_hash: String,
+    pub caption: Option<String>,
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub path: Option<String>,
+    pub file_id: Option<String>,
+    pub album_id: Option<String>,
+    pub scope: String,
+    pub author_id: Option<String>,
+    pub session: Option<String>,
+    pub source: String,
+    pub trust: i64,
+    pub confidence: f64,
+    pub recorded_at: Option<i64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub size_bytes: Option<i64>,
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,7 +259,14 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) {
     }
 }
 
-const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, recorded_at, usage, author_id";
+const CLAIM_COLS: &str = "id, kind, key, text, scope, source, session, confidence, trust, status, supersedes, superseded_by, valid_from, recorded_at, usage, author_id, reinforcement_count, last_seen_at, curator_flags, norm_hash";
+
+pub fn parse_flags(raw: &str) -> Vec<String> {
+    let mut flags: Vec<String> = raw.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
+    flags.sort();
+    flags.dedup();
+    flags
+}
 
 fn row_claim(r: &rusqlite::Row) -> rusqlite::Result<Claim> {
     Ok(Claim {
@@ -204,6 +286,34 @@ fn row_claim(r: &rusqlite::Row) -> rusqlite::Result<Claim> {
         recorded_at: r.get(13)?,
         usage: r.get(14)?,
         author_id: r.get(15)?,
+        reinforcement_count: r.get(16)?,
+        last_seen_at: r.get(17)?,
+        curator_flags: parse_flags(&r.get::<_, String>(18)?),
+        norm_hash: r.get(19)?,
+    })
+}
+
+fn row_media_ref(r: &rusqlite::Row) -> rusqlite::Result<MediaRef> {
+    Ok(MediaRef {
+        claim_id: r.get(0)?,
+        media_kind: r.get(1)?,
+        content_hash: r.get(2)?,
+        descriptor: r.get(3)?,
+        caption: r.get(4)?,
+        filename: r.get(5)?,
+        mime_type: r.get(6)?,
+        path: r.get(7)?,
+        file_id: r.get(8)?,
+        album_id: r.get(9)?,
+        scope: r.get(10)?,
+        author_id: r.get(11)?,
+        width: r.get(12)?,
+        height: r.get(13)?,
+        duration_ms: r.get(14)?,
+        size_bytes: r.get(15)?,
+        seen_count: r.get(16)?,
+        created_at: r.get(17)?,
+        last_seen_at: r.get(18)?,
     })
 }
 
@@ -293,6 +403,36 @@ impl Engine {
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
                 id UNINDEXED, summary, raw, tokenize='porter unicode61'
+            );
+            CREATE TABLE IF NOT EXISTS media_refs (
+                claim_id TEXT PRIMARY KEY,
+                media_kind TEXT NOT NULL DEFAULT 'other',
+                content_hash TEXT NOT NULL,
+                descriptor TEXT NOT NULL DEFAULT '',
+                caption TEXT,
+                filename TEXT,
+                mime_type TEXT,
+                path TEXT,
+                file_id TEXT,
+                album_id TEXT,
+                scope TEXT NOT NULL,
+                author_id TEXT,
+                width INTEGER,
+                height INTEGER,
+                duration_ms INTEGER,
+                size_bytes INTEGER,
+                seen_count INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                last_seen_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS media_scope_hash ON media_refs(scope, content_hash);
+            CREATE INDEX IF NOT EXISTS media_path ON media_refs(path);
+            CREATE TABLE IF NOT EXISTS claim_sessions (
+                claim_id TEXT NOT NULL,
+                session TEXT NOT NULL,
+                first_seen_at INTEGER NOT NULL DEFAULT 0,
+                last_seen_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (claim_id, session)
             );",
         )
         .map_err(|e| format!("init engine db: {e}"))?;
@@ -308,6 +448,16 @@ impl Engine {
         ensure_column(&conn, "episodes", "recorded_at", "recorded_at INTEGER NOT NULL DEFAULT 0");
         ensure_column(&conn, "episodes", "usage", "usage INTEGER NOT NULL DEFAULT 0");
         ensure_column(&conn, "episodes", "opened", "opened INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "claims", "reinforcement_count", "reinforcement_count INTEGER NOT NULL DEFAULT 1");
+        ensure_column(&conn, "claims", "last_seen_at", "last_seen_at INTEGER NOT NULL DEFAULT 0");
+        ensure_column(&conn, "claims", "curator_flags", "curator_flags TEXT NOT NULL DEFAULT ''");
+        ensure_column(&conn, "episodes", "curator_flags", "curator_flags TEXT NOT NULL DEFAULT ''");
+        let _ = conn.execute_batch(
+            "UPDATE claims SET last_seen_at = recorded_at WHERE last_seen_at = 0;
+             INSERT OR IGNORE INTO claim_sessions(claim_id, session, first_seen_at, last_seen_at)
+                 SELECT id, session, recorded_at, recorded_at FROM claims
+                 WHERE session IS NOT NULL AND session <> '';",
+        );
         let _ = conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS episodes_scope ON episodes(scope, recorded_at);
              INSERT INTO episodes_fts(id, summary, raw)
@@ -434,7 +584,12 @@ impl Engine {
                     continue;
                 }
                 if p.status == "active" {
-                    return Ok((p.clone(), InsertOutcome::Deduped));
+                    // A restatement is reinforcement: count it and
+                    // remember the session it recurred in. The
+                    // curator reads both (promotion at 3+ sessions,
+                    // decay exemption for reinforced claims).
+                    let reinforced = self.reinforce_claim(&p.id, input.session.as_deref(), recorded_at);
+                    return Ok((reinforced.unwrap_or_else(|| p.clone()), InsertOutcome::Deduped));
                 }
                 if (p.status == "forgotten" || p.status == "superseded") && kind != "correction" {
                     return Ok((p.clone(), InsertOutcome::BlockedResurrection));
@@ -476,13 +631,17 @@ impl Engine {
             recorded_at,
             usage: 0,
             author_id,
+            reinforcement_count: 1,
+            last_seen_at: recorded_at,
+            curator_flags: Vec::new(),
+            norm_hash: norm_hash.clone(),
         };
         {
             let c = self.conn.lock().unwrap();
             c.execute(
-                "INSERT INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,recorded_at,usage,author_id)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
-                params![claim.id, claim.kind, claim.key, claim.text, norm_hash, claim.scope, claim.source, claim.session, claim.confidence, claim.trust, claim.status, claim.supersedes, claim.superseded_by, claim.valid_from, claim.recorded_at, claim.author_id],
+                "INSERT INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,recorded_at,usage,author_id,reinforcement_count,last_seen_at,curator_flags)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,1,?,'')",
+                params![claim.id, claim.kind, claim.key, claim.text, norm_hash, claim.scope, claim.source, claim.session, claim.confidence, claim.trust, claim.status, claim.supersedes, claim.superseded_by, claim.valid_from, claim.recorded_at, claim.author_id, claim.recorded_at],
             )
             .map_err(|e| format!("insert claim: {e}"))?;
             // Forgotten claims stay out of every index; superseded
@@ -496,6 +655,7 @@ impl Engine {
         if claim.status != "forgotten" {
             self.index_doc("claim", &claim.id, &[claim.text.clone()]);
         }
+        self.record_claim_session(&claim.id, claim.session.as_deref(), claim.recorded_at);
 
         let mut superseded = Vec::new();
         if claim.status == "active" {
@@ -682,20 +842,52 @@ impl Engine {
     }
 
     fn retire_claim(&self, id: &str, status: &str, by: Option<&str>) {
-        let c = self.conn.lock().unwrap();
-        let _ = c.execute(
-            "UPDATE claims SET status=?1, superseded_by=COALESCE(?2, superseded_by) WHERE id=?3",
-            params![status, by, id],
-        );
-        if status == "forgotten" {
-            let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+        {
+            let c = self.conn.lock().unwrap();
             let _ = c.execute(
-                "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
-                params![id],
+                "UPDATE claims SET status=?1, superseded_by=COALESCE(?2, superseded_by) WHERE id=?3",
+                params![status, by, id],
             );
+            if status == "forgotten" {
+                let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+                let _ = c.execute(
+                    "DELETE FROM engine_vectors WHERE kind='claim' AND id=?1",
+                    params![id],
+                );
+            }
+        }
+        if status == "forgotten" {
+            // Forgotten media loses its reference, and its file when
+            // no other claim (in any scope) still points at it.
+            self.cleanup_media_refs(&[id.to_string()]);
         }
         // Superseded rows stay in FTS for archive recall; match
         // filters status='active' in SQL.
+    }
+
+    pub fn record_claim_session(&self, claim_id: &str, session: Option<&str>, at: i64) {
+        let Some(session) = session.map(str::trim).filter(|s| !s.is_empty()) else { return };
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "INSERT INTO claim_sessions(claim_id, session, first_seen_at, last_seen_at) VALUES(?1,?2,?3,?3)
+             ON CONFLICT(claim_id, session) DO UPDATE SET last_seen_at=MAX(last_seen_at, ?3)",
+            params![claim_id, session, at],
+        );
+    }
+
+    /// Restatement bookkeeping: reinforcement count, last_seen, and
+    /// the session the claim recurred in.
+    pub fn reinforce_claim(&self, claim_id: &str, session: Option<&str>, at: i64) -> Option<Claim> {
+        {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "UPDATE claims SET reinforcement_count = reinforcement_count + 1,
+                 last_seen_at = MAX(last_seen_at, ?1) WHERE id=?2",
+                params![at, claim_id],
+            );
+        }
+        self.record_claim_session(claim_id, session, at);
+        self.claims_where("WHERE id=?1", params![claim_id]).into_iter().next()
     }
 
     pub fn active_claims(&self, scope: &str) -> Vec<Claim> {
@@ -716,28 +908,114 @@ impl Engine {
         claims
     }
 
+    /// Delete media references for forgotten claims. A local file is
+    /// removed only when no remaining reference in any scope points
+    /// at the same path, so forgetting in one scope never destroys a
+    /// file another scope still remembers. Returns (refs deleted,
+    /// files deleted, files retained because still referenced).
+    pub fn cleanup_media_refs(&self, claim_ids: &[String]) -> (usize, Vec<String>, usize) {
+        let mut paths: Vec<String> = Vec::new();
+        let mut deleted_refs = 0usize;
+        {
+            let c = self.conn.lock().unwrap();
+            for id in claim_ids {
+                if let Ok(path) = c.query_row(
+                    "SELECT path FROM media_refs WHERE claim_id=?1",
+                    params![id],
+                    |r| r.get::<_, Option<String>>(0),
+                ) {
+                    if let Some(path) = path.filter(|p| !p.trim().is_empty()) {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    }
+                }
+                deleted_refs += c
+                    .execute("DELETE FROM media_refs WHERE claim_id=?1", params![id])
+                    .unwrap_or(0);
+            }
+        }
+        let mut files_deleted: Vec<String> = Vec::new();
+        let mut files_retained = 0usize;
+        for path in paths {
+            let remaining: i64 = {
+                let c = self.conn.lock().unwrap();
+                c.query_row(
+                    "SELECT COUNT(*) FROM media_refs WHERE path=?1",
+                    params![path],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            };
+            if remaining > 0 {
+                files_retained += 1;
+            } else if Path::new(&path).is_file() && std::fs::remove_file(&path).is_ok() {
+                files_deleted.push(path);
+            }
+        }
+        (deleted_refs, files_deleted, files_retained)
+    }
+
+    pub fn media_ref_for(&self, claim_id: &str) -> Option<MediaRef> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT claim_id, media_kind, content_hash, descriptor, caption, filename, mime_type,
+                    path, file_id, album_id, scope, author_id, width, height, duration_ms,
+                    size_bytes, seen_count, created_at, last_seen_at
+             FROM media_refs WHERE claim_id=?1",
+            params![claim_id],
+            row_media_ref,
+        )
+        .ok()
+    }
+
+    /// Forget by claim id, media content hash, exact text, or a
+    /// substring of at least 8 chars. Scope-bounded: only claims
+    /// visible from `scope` can be forgotten from it. Exact id, hash,
+    /// or text wins over substring matches, and an exact id or hash
+    /// also reaches a superseded (archive) claim so its media file
+    /// can be deleted. Forgotten media loses its reference, and its
+    /// file when unreferenced.
     pub fn forget(&self, scope: &str, id_or_text: &str) -> Value {
         let vis = visible_scopes(scope);
         let needle = normalize_text(id_or_text);
-        let mut forgotten: Vec<String> = Vec::new();
-        for cl in self.active_claims(scope) {
-            if !vis.contains(&cl.scope) {
-                continue;
-            }
-            if cl.id == id_or_text || normalize_text(&cl.text) == needle || normalize_text(&cl.text).contains(&needle) && needle.len() >= 8 {
-                forgotten.push(cl.id);
-            }
-        }
-        // Exact id / exact text wins over substring matches.
-        let exact: Vec<String> = self
-            .active_claims(scope)
-            .into_iter()
+        let active = self.active_claims(scope);
+        let mut exact: Vec<String> = active
+            .iter()
             .filter(|cl| cl.id == id_or_text || normalize_text(&cl.text) == needle)
-            .map(|cl| cl.id)
+            .map(|cl| cl.id.clone())
             .collect();
-        if !exact.is_empty() {
-            forgotten = exact;
+        // Exact id / content-hash reach beyond active claims.
+        {
+            let c = self.conn.lock().unwrap();
+            let ph = vis.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT c.id FROM claims c LEFT JOIN media_refs m ON m.claim_id = c.id
+                 WHERE c.scope IN ({ph}) AND c.status <> 'forgotten'
+                   AND (c.id = ? OR m.content_hash = ?)"
+            );
+            let mut args: Vec<&dyn rusqlite::ToSql> = vis.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            args.push(&id_or_text);
+            args.push(&id_or_text);
+            if let Ok(mut stmt) = c.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map(args.as_slice(), |r| r.get::<_, String>(0)) {
+                    for id in rows.filter_map(|r| r.ok()) {
+                        if !exact.contains(&id) {
+                            exact.push(id);
+                        }
+                    }
+                };
+            };
         }
+        let forgotten: Vec<String> = if !exact.is_empty() {
+            exact
+        } else {
+            active
+                .iter()
+                .filter(|cl| needle.len() >= 8 && normalize_text(&cl.text).contains(&needle))
+                .map(|cl| cl.id.clone())
+                .collect()
+        };
         {
             let c = self.conn.lock().unwrap();
             for id in &forgotten {
@@ -749,7 +1027,15 @@ impl Engine {
                 );
             }
         }
-        json!({ "forgotten": forgotten, "count": forgotten.len(), "scope": normalize_scope(scope) })
+        let (refs_deleted, files_deleted, files_retained) = self.cleanup_media_refs(&forgotten);
+        json!({
+            "forgotten": forgotten,
+            "count": forgotten.len(),
+            "scope": normalize_scope(scope),
+            "media_refs_deleted": refs_deleted,
+            "files_deleted": files_deleted,
+            "files_retained": files_retained,
+        })
     }
 }
 
@@ -1041,7 +1327,14 @@ impl Engine {
                 .filter(|c| c.kind == kind && c.status == "active")
                 .collect();
             items.sort_by(|a, b| {
-                b.trust.cmp(&a.trust).then(a.recorded_at.cmp(&b.recorded_at)).then(a.id.cmp(&b.id))
+                // Decay-demoted cold claims sink to the end of their
+                // section, so a small tier budget slices them first.
+                let demoted = |c: &Claim| c.curator_flags.iter().any(|f| f == "decay_demoted");
+                demoted(a)
+                    .cmp(&demoted(b))
+                    .then(b.trust.cmp(&a.trust))
+                    .then(a.recorded_at.cmp(&b.recorded_at))
+                    .then(a.id.cmp(&b.id))
             });
             if !items.is_empty() {
                 let lines: Vec<String> = items.iter().map(|c| format!("- {}", c.text)).collect();
@@ -1187,6 +1480,8 @@ struct Candidate {
     fields: Vec<(f64, String)>,
     chunk_seed: String,
     chunk_prefix: Option<String>,
+    media: Option<MediaRef>,
+    decay_demoted: bool,
 }
 
 impl Candidate {
@@ -1232,6 +1527,8 @@ fn claim_candidate(
     recorded_at: i64,
     session: Option<String>,
     author_id: Option<String>,
+    media: Option<MediaRef>,
+    decay_demoted: bool,
 ) -> Candidate {
     Candidate {
         kind: "claim".to_string(),
@@ -1251,6 +1548,8 @@ fn claim_candidate(
         usage,
         opened,
         recorded_at,
+        media,
+        decay_demoted,
     }
 }
 
@@ -1292,6 +1591,8 @@ fn note_candidate(
         usage,
         opened,
         recorded_at: updated_at,
+        media: None,
+        decay_demoted: false,
     }
 }
 
@@ -1339,6 +1640,8 @@ fn episode_candidate(
         usage,
         opened,
         recorded_at,
+        media: None,
+        decay_demoted: false,
     }
 }
 
@@ -1362,16 +1665,44 @@ fn parse_iso_ms(at: &str) -> Option<i64> {
     Some(days * 86_400_000)
 }
 
-const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id";
+const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id, c.curator_flags, m.claim_id, m.media_kind, m.content_hash, m.descriptor, m.caption, m.filename, m.mime_type, m.path, m.file_id, m.album_id, m.scope, m.author_id, m.width, m.height, m.duration_ms, m.size_bytes, m.seen_count, m.created_at, m.last_seen_at";
+const CLAIM_MEDIA_JOIN: &str = "LEFT JOIN media_refs m ON m.claim_id = c.id";
 const NOTE_CAND_COLS: &str =
     "n.id, n.kind, n.name, n.body, n.scope, n.source, n.usage, n.opened, n.updated_at";
 const EPISODE_CAND_COLS: &str =
     "e.id, e.summary, e.raw, e.scope, e.importance, e.usage, e.opened, e.recorded_at, e.at, e.session";
 
 fn row_claim_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
+    let flags: String = r.get(13)?;
+    let media = match r.get::<_, Option<String>>(14)? {
+        Some(claim_id) => Some(MediaRef {
+            claim_id,
+            media_kind: r.get(15)?,
+            content_hash: r.get(16)?,
+            descriptor: r.get(17)?,
+            caption: r.get(18)?,
+            filename: r.get(19)?,
+            mime_type: r.get(20)?,
+            path: r.get(21)?,
+            file_id: r.get(22)?,
+            album_id: r.get(23)?,
+            scope: r.get(24)?,
+            author_id: r.get(25)?,
+            width: r.get(26)?,
+            height: r.get(27)?,
+            duration_ms: r.get(28)?,
+            size_bytes: r.get(29)?,
+            seen_count: r.get(30)?,
+            created_at: r.get(31)?,
+            last_seen_at: r.get(32)?,
+        }),
+        None => None,
+    };
     Ok(claim_candidate(
         r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
         r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
+        media,
+        parse_flags(&flags).iter().any(|f| f == "decay_demoted"),
     ))
 }
 
@@ -1427,7 +1758,7 @@ fn lexical_candidates(
     let lim = limit_each as i64;
     let mut out = Vec::new();
     let sql = format!(
-        "SELECT {CLAIM_CAND_COLS} FROM claims_fts f JOIN claims c ON c.id = f.id
+        "SELECT {CLAIM_CAND_COLS} FROM claims_fts f JOIN claims c ON c.id = f.id {CLAIM_MEDIA_JOIN}
          WHERE claims_fts MATCH ? AND c.scope IN ({ph}) AND {status}
          ORDER BY bm25(claims_fts) ASC LIMIT ?"
     );
@@ -1469,7 +1800,7 @@ fn entity_candidates(
     let lim: i64 = 20;
     let mut out = Vec::new();
     let sql = format!(
-        "SELECT {CLAIM_CAND_COLS} FROM claims c
+        "SELECT {CLAIM_CAND_COLS} FROM claims c {CLAIM_MEDIA_JOIN}
          WHERE lower(c.text) LIKE ? ESCAPE '\\' AND c.scope IN ({ph}) AND {status}
          ORDER BY c.recorded_at DESC LIMIT ?"
     );
@@ -1509,7 +1840,7 @@ fn fetch_candidate(
     match kind {
         "claim" => {
             let sql = format!(
-                "SELECT {CLAIM_CAND_COLS} FROM claims c WHERE c.id = ? AND c.scope IN ({ph}) AND {status}"
+                "SELECT {CLAIM_CAND_COLS} FROM claims c {CLAIM_MEDIA_JOIN} WHERE c.id = ? AND c.scope IN ({ph}) AND {status}"
             );
             query_candidates(conn, &sql, &args, row_claim_candidate).into_iter().next()
         }
@@ -1542,7 +1873,7 @@ fn missing_vector_candidates(
     let lim = cap as i64;
     let mut out = Vec::new();
     let sql = format!(
-        "SELECT {CLAIM_CAND_COLS} FROM claims c
+        "SELECT {CLAIM_CAND_COLS} FROM claims c {CLAIM_MEDIA_JOIN}
          WHERE c.scope IN ({ph}) AND {status}
            AND NOT EXISTS (SELECT 1 FROM engine_vectors v
                            WHERE v.kind = 'claim' AND v.id = c.id AND v.model = ?)
@@ -1698,6 +2029,10 @@ pub struct MatchHit {
     /// Lexical score before semantic bonus and multipliers.
     pub lexical_score: f64,
     pub recorded_at: i64,
+    /// Media reference when this hit is a media descriptor claim, so
+    /// the harness can reattach the file. Absent for text hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaRef>,
 }
 
 impl Engine {
@@ -1760,6 +2095,8 @@ impl Engine {
             .map(|h| {
                 if h.status == "undetermined" {
                     format!("- [{} undetermined] {} (conflicting stored values; do not assume)", h.kind, h.text)
+                } else if let Some(media) = &h.media {
+                    format!("- [media] {} (media_id: {}, kind: {})", h.text, h.id, media.media_kind)
                 } else {
                     format!("- [{}] {}", h.kind, h.text)
                 }
@@ -2158,6 +2495,9 @@ impl Engine {
             if cand.status == "superseded" {
                 score *= 0.85;
             }
+            if cand.decay_demoted && !include_superseded {
+                score *= 0.7;
+            }
             if let (Some(current), Some(doc_session)) = (session, cand.session.as_deref()) {
                 if current == doc_session {
                     score *= matcher::SAME_SESSION_BOOST;
@@ -2177,6 +2517,7 @@ impl Engine {
                     cosine,
                     lexical_score: raw,
                     recorded_at: cand.recorded_at,
+                    media: cand.media,
                 },
                 !lexical_admitted,
             ));
@@ -2452,34 +2793,826 @@ impl Engine {
         json!({ "notes": out })
     }
 
+    // ── media claims ────────────────────────────────────────────────
+
+    /// Store a media descriptor claim plus its reference. The
+    /// descriptor (caption, filename, transcript, or a description
+    /// the session model wrote) is the claim text, so FTS and the
+    /// Ternlight embedding index it like any claim and paraphrase
+    /// retrieval finds the file by meaning. Dedupe is by
+    /// (scope, content_hash): the same file re-sent in the same
+    /// scope reinforces the one claim, merges new descriptor text,
+    /// and fills missing reference fields. The same hash in another
+    /// scope is a separate claim; scope isolation is unchanged and
+    /// author attribution never widens it. A forgotten hash re-sent
+    /// explicitly starts fresh: the tombstone is removed, because
+    /// the arrival itself is the user presenting the file again.
+    pub fn media_put(&self, input: &MediaInput) -> Result<Value, String> {
+        let scope = normalize_scope(&input.scope);
+        let media_kind = {
+            let k = input.media_kind.trim().to_lowercase();
+            if MEDIA_KINDS.contains(&k.as_str()) { k } else if k.is_empty() { "other".to_string() } else { k }
+        };
+        let caption = input.caption.clone().filter(|c| !c.trim().is_empty());
+        let filename = input.filename.clone().filter(|c| !c.trim().is_empty());
+        let descriptor = {
+            let mut parts: Vec<String> = Vec::new();
+            let d = input.descriptor.trim().to_string();
+            if !d.is_empty() {
+                parts.push(d);
+            }
+            if let Some(c) = &caption {
+                if !parts.iter().any(|p| p.contains(c.trim())) {
+                    parts.push(c.trim().to_string());
+                }
+            }
+            if let Some(f) = &filename {
+                if !parts.iter().any(|p| p.contains(f.trim())) {
+                    parts.push(f.trim().to_string());
+                }
+            }
+            parts.join(" | ")
+        };
+        if descriptor.is_empty() {
+            return Err("media_put: descriptor, caption, or filename is required".into());
+        }
+        let path = input.path.clone().filter(|p| !p.trim().is_empty());
+        let file_id = input.file_id.clone().filter(|p| !p.trim().is_empty());
+        let mut content_hash = input.content_hash.trim().to_lowercase();
+        if content_hash.is_empty() {
+            // Derive a content hash from a readable local file so
+            // dedupe still works when the harness did not hash it.
+            match path.as_deref().and_then(hash_file_fnv) {
+                Some(h) => content_hash = h,
+                None => {
+                    return Err(
+                        "media_put: content_hash is required (or a readable local path)".into(),
+                    )
+                }
+            }
+        }
+        let recorded_at = input.recorded_at.unwrap_or_else(now_ms);
+        let author_id = input
+            .author_id
+            .clone()
+            .filter(|a| !a.trim().is_empty());
+
+        // Existing reference for this hash in this scope?
+        let existing: Option<(String, String)> = {
+            let c = self.conn.lock().unwrap();
+            c.query_row(
+                "SELECT m.claim_id, c.status FROM media_refs m JOIN claims c ON c.id = m.claim_id
+                 WHERE m.scope=?1 AND m.content_hash=?2",
+                params![scope, content_hash],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+        };
+        if let Some((claim_id, status)) = existing {
+            if status == "forgotten" {
+                // Explicit re-arrival after forget: drop the
+                // tombstone and insert fresh below.
+                let c = self.conn.lock().unwrap();
+                let _ = c.execute("DELETE FROM media_refs WHERE claim_id=?1", params![claim_id]);
+                let _ = c.execute("DELETE FROM claims WHERE id=?1", params![claim_id]);
+                let _ = c.execute("DELETE FROM claim_sessions WHERE claim_id=?1", params![claim_id]);
+            } else {
+                // Hash dedupe: reinforce, merge descriptor, fill gaps.
+                let claim = self
+                    .claims_where("WHERE id=?1", params![claim_id])
+                    .into_iter()
+                    .next()
+                    .ok_or("media_put: existing claim vanished")?;
+                let merged_descriptor = merge_descriptor(&claim.text, &descriptor);
+                {
+                    let c = self.conn.lock().unwrap();
+                    let _ = c.execute(
+                        "UPDATE claims SET status='active', superseded_by=NULL, text=?1,
+                         reinforcement_count=reinforcement_count+1,
+                         last_seen_at=MAX(last_seen_at, ?2) WHERE id=?3",
+                        params![merged_descriptor, recorded_at, claim_id],
+                    );
+                    let _ = c.execute(
+                        "UPDATE media_refs SET descriptor=?1, seen_count=seen_count+1,
+                         last_seen_at=MAX(last_seen_at, ?2),
+                         caption=COALESCE(caption, ?3), filename=COALESCE(filename, ?4),
+                         mime_type=COALESCE(mime_type, ?5), path=COALESCE(path, ?6),
+                         file_id=COALESCE(file_id, ?7), album_id=COALESCE(album_id, ?8),
+                         width=COALESCE(width, ?9), height=COALESCE(height, ?10),
+                         duration_ms=COALESCE(duration_ms, ?11),
+                         size_bytes=COALESCE(size_bytes, ?12)
+                         WHERE claim_id=?13",
+                        params![
+                            merged_descriptor, recorded_at, caption, filename,
+                            input.mime_type, path, file_id, input.album_id,
+                            input.width, input.height, input.duration_ms,
+                            input.size_bytes, claim_id
+                        ],
+                    );
+                    let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![claim_id]);
+                    let _ = c.execute(
+                        "INSERT INTO claims_fts(id,text) VALUES(?1,?2)",
+                        params![claim_id, merged_descriptor],
+                    );
+                }
+                if merged_descriptor != claim.text {
+                    let chunks: Vec<String> = text_chunks(&merged_descriptor, MAX_CHUNKS_PER_DOC).into_iter().map(str::to_string).collect();
+                    self.index_doc("claim", &claim_id, &chunks);
+                }
+                self.record_claim_session(&claim_id, input.session.as_deref(), recorded_at);
+                let claim = self
+                    .claims_where("WHERE id=?1", params![claim_id])
+                    .into_iter()
+                    .next()
+                    .unwrap_or(claim);
+                let media = self.media_ref_for(&claim_id);
+                return Ok(json!({
+                    "claim": claim,
+                    "media": media,
+                    "deduped": true,
+                    "outcome": { "deduped": true },
+                }));
+            }
+        }
+
+        let explicit_id = input.id.clone().filter(|i| !i.trim().is_empty());
+        let id = explicit_id.clone().unwrap_or_else(|| fnv64(&format!("media|{scope}|{content_hash}")));
+        if let Some(other) = self.claims_where("WHERE id=?1", params![id]).into_iter().next() {
+            if other.scope != scope {
+                return Err(format!("media_put: claim {id} already exists in another scope"));
+            }
+            return Err(format!("media_put: claim {id} already exists"));
+        }
+        let norm_hash = fnv64(&format!("media|{scope}|{content_hash}"));
+        let source = if input.source.trim().is_empty() { "media".to_string() } else { input.source.clone() };
+        {
+            let c = self.conn.lock().unwrap();
+            c.execute(
+                "INSERT INTO claims(id,kind,key,text,norm_hash,scope,source,session,confidence,trust,status,supersedes,superseded_by,valid_from,recorded_at,usage,author_id,reinforcement_count,last_seen_at,curator_flags)
+                 VALUES(?1,'media',NULL,?2,?3,?4,?5,?6,?7,?8,'active',NULL,NULL,NULL,?9,0,?10,1,?9,'')",
+                params![
+                    id, descriptor, norm_hash, scope, source, input.session,
+                    if input.confidence > 0.0 { input.confidence.clamp(0.0, 1.0) } else { 0.9 },
+                    input.trust, recorded_at, author_id
+                ],
+            )
+            .map_err(|e| format!("media_put insert claim: {e}"))?;
+            c.execute(
+                "INSERT INTO media_refs(claim_id,media_kind,content_hash,descriptor,caption,filename,mime_type,path,file_id,album_id,scope,author_id,width,height,duration_ms,size_bytes,seen_count,created_at,last_seen_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,1,?17,?17)",
+                params![
+                    id, media_kind, content_hash, descriptor, caption, filename,
+                    input.mime_type, path, file_id, input.album_id, scope, author_id,
+                    input.width, input.height, input.duration_ms, input.size_bytes,
+                    recorded_at
+                ],
+            )
+            .map_err(|e| format!("media_put insert ref: {e}"))?;
+            let _ = c.execute("DELETE FROM claims_fts WHERE id=?1", params![id]);
+            let _ = c.execute("INSERT INTO claims_fts(id,text) VALUES(?1,?2)", params![id, descriptor]);
+        }
+        // Descriptor embedding: chunked like notes and episodes, so a
+        // long transcript is scored by its best chunk.
+        let chunks: Vec<String> = text_chunks(&descriptor, MAX_CHUNKS_PER_DOC).into_iter().map(str::to_string).collect();
+        self.index_doc("claim", &id, &chunks);
+        self.record_claim_session(&id, input.session.as_deref(), recorded_at);
+        let claim = self.claims_where("WHERE id=?1", params![id]).into_iter().next();
+        let media = self.media_ref_for(&id);
+        Ok(json!({
+            "claim": claim,
+            "media": media,
+            "deduped": false,
+            "outcome": { "inserted": true },
+        }))
+    }
+
     // ── consolidation ───────────────────────────────────────────────
 
     fn content_hash(&self) -> String {
+        // Hash-gate input: every input the curator reads, plus a day
+        // bucket so decay is re-evaluated once a day on idle even
+        // when nothing else changed. Same state, same day: no-op.
         let c = self.conn.lock().unwrap();
-        let mut acc = String::new();
-        if let Ok(mut stmt) = c.prepare("SELECT id, status, norm_hash FROM claims ORDER BY id") {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok(format!("{}:{}:{};", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            }) {
-                for row in rows.filter_map(|r| r.ok()) {
-                    acc.push_str(&row);
+        // Streaming FNV: episode raw text can be large, so the hash
+        // never materializes the whole corpus as one string.
+        let mut hash_state: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |bytes: &[u8]| {
+            for b in bytes {
+                hash_state ^= *b as u64;
+                hash_state = hash_state.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        feed(format!("day:{};", now_ms() / 86_400_000).as_bytes());
+        let push_rows = |sql: &str, feed: &mut dyn FnMut(&[u8])| {
+            if let Ok(mut stmt) = c.prepare(sql) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    let mut row = String::new();
+                    for i in 0..r.as_ref().column_count() {
+                        match r.get::<_, rusqlite::types::Value>(i) {
+                            Ok(rusqlite::types::Value::Text(t)) => row.push_str(&t),
+                            Ok(rusqlite::types::Value::Integer(n)) => row.push_str(&n.to_string()),
+                            Ok(rusqlite::types::Value::Real(f)) => row.push_str(&f.to_string()),
+                            _ => {}
+                        }
+                        row.push(':');
+                    }
+                    Ok(row)
+                }) {
+                    for row in rows.filter_map(|r| r.ok()) {
+                        feed(row.as_bytes());
+                        feed(b";");
+                    }
                 }
             }
-        }
-        if let Ok(mut stmt) = c.prepare("SELECT id, body FROM notes ORDER BY id") {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok(format!("{}:{};", r.get::<_, String>(0)?, fnv64(&r.get::<_, String>(1)?)))
-            }) {
-                for row in rows.filter_map(|r| r.ok()) {
-                    acc.push_str(&row);
-                }
-            }
-        }
-        fnv64(&acc)
+        };
+        push_rows(
+            // usage/opened are excluded: match and recall bump them
+            // constantly, and the day bucket re-evaluates decay.
+            "SELECT id, kind, COALESCE(key,''), status, norm_hash, scope, trust, recorded_at,
+                    reinforcement_count, last_seen_at, curator_flags
+             FROM claims ORDER BY id",
+            &mut feed,
+        );
+        push_rows("SELECT claim_id, session FROM claim_sessions ORDER BY claim_id, session", &mut feed);
+        push_rows("SELECT id, body FROM notes ORDER BY id", &mut feed);
+        push_rows(
+            "SELECT id, scope, COALESCE(session,''), recorded_at, curator_flags,
+                    summary, raw FROM episodes ORDER BY id",
+            &mut feed,
+        );
+        push_rows(
+            "SELECT claim_id, content_hash, descriptor, COALESCE(path,''), COALESCE(file_id,''),
+                    seen_count, last_seen_at FROM media_refs ORDER BY claim_id",
+            &mut feed,
+        );
+        format!("{:x}", hash_state)
     }
 
-    /// Hash-gated: unchanged content is a no-op. Otherwise regenerate
-    /// bond cores, prune FTS orphans, collapse exact duplicates.
+    fn set_claim_flag(&self, claim_id: &str, flag: &str, on: bool) {
+        let current: String = {
+            let c = self.conn.lock().unwrap();
+            c.query_row("SELECT curator_flags FROM claims WHERE id=?1", params![claim_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap_or_default()
+        };
+        let mut flags = parse_flags(&current);
+        if on && !flags.iter().any(|f| f == flag) {
+            flags.push(flag.to_string());
+        }
+        if !on {
+            flags.retain(|f| f != flag);
+        }
+        flags.sort();
+        flags.dedup();
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "UPDATE claims SET curator_flags=?1 WHERE id=?2",
+            params![flags.join(","), claim_id],
+        );
+    }
+
+    fn set_episode_flag(&self, episode_id: &str, flag: &str, on: bool) {
+        let current: String = {
+            let c = self.conn.lock().unwrap();
+            c.query_row("SELECT curator_flags FROM episodes WHERE id=?1", params![episode_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap_or_default()
+        };
+        let mut flags = parse_flags(&current);
+        if on && !flags.iter().any(|f| f == flag) {
+            flags.push(flag.to_string());
+        }
+        if !on {
+            flags.retain(|f| f != flag);
+        }
+        flags.sort();
+        flags.dedup();
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "UPDATE episodes SET curator_flags=?1 WHERE id=?2",
+            params![flags.join(","), episode_id],
+        );
+    }
+
+    /// Move a merged duplicate's credit onto the keeper:
+    /// reinforcement, last_seen, usage, opened, and sessions.
+    fn transfer_claim_credit(&self, keeper_id: &str, loser: &Claim) {
+        let c = self.conn.lock().unwrap();
+        let _ = c.execute(
+            "UPDATE claims SET reinforcement_count = reinforcement_count + ?1,
+             last_seen_at = MAX(last_seen_at, ?2),
+             usage = usage + (SELECT usage FROM claims WHERE id=?3),
+             opened = opened + (SELECT opened FROM claims WHERE id=?3)
+             WHERE id=?4",
+            params![loser.reinforcement_count, loser.last_seen_at, loser.id, keeper_id],
+        );
+        let _ = c.execute(
+            "INSERT OR IGNORE INTO claim_sessions(claim_id, session, first_seen_at, last_seen_at)
+             SELECT ?1, session, first_seen_at, last_seen_at FROM claim_sessions WHERE claim_id=?2",
+            params![keeper_id, loser.id],
+        );
+    }
+
+    /// First-chunk stored vectors for one document kind, decoded
+    /// from int8. Bounded by the caller through the id set.
+    fn first_chunk_vectors(&self, kind: &str, ids: &HashSet<String>) -> HashMap<String, Vec<f32>> {
+        let model = self.embedder.model_id();
+        let c = self.conn.lock().unwrap();
+        let mut out: HashMap<String, Vec<f32>> = HashMap::new();
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT id, vector FROM engine_vectors WHERE kind=?1 AND model=?2 AND chunk=0",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![kind, model], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                for (id, blob) in rows.filter_map(|r| r.ok()) {
+                    if !ids.contains(&id) || blob.len() < 5 {
+                        continue;
+                    }
+                    let scale = f32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+                    out.insert(
+                        id,
+                        blob[4..].iter().map(|b| (*b as i8) as f32 * scale).collect(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Semantic dedupe: merge near-identical unkeyed soft claims in
+    /// the same scope and kind. Constraints, rules, corrections, and
+    /// media never merge silently; keyed claims are left to
+    /// supersession and undetermined handling. The keeper is the
+    /// higher-trust, more-reinforced, newer claim; losers are
+    /// superseded by it with their credit transferred.
+    fn curator_semantic_dedupe(&self) -> Vec<Value> {
+        let eligible: Vec<Claim> = self
+            .claims_where(
+                "WHERE status='active' AND key IS NULL
+                   AND kind IN ('preference','fact','decision')
+                 ORDER BY recorded_at DESC, id ASC LIMIT 1000",
+                params![],
+            )
+            .into_iter()
+            .collect();
+        if eligible.len() < 2 {
+            return Vec::new();
+        }
+        let ids: HashSet<String> = eligible.iter().map(|c| c.id.clone()).collect();
+        let vectors = self.first_chunk_vectors("claim", &ids);
+        let token_sets: Vec<HashSet<String>> = eligible
+            .iter()
+            .map(|c| matcher::tokenize(&c.text).into_iter().collect())
+            .collect();
+        let digit_sets: Vec<HashSet<String>> = eligible
+            .iter()
+            .map(|c| {
+                c.text
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+        // Union-find over duplicate pairs, deterministic pair order.
+        let mut parent: Vec<usize> = (0..eligible.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for i in 0..eligible.len() {
+            for j in (i + 1)..eligible.len() {
+                let (a, b) = (&eligible[i], &eligible[j]);
+                if a.scope != b.scope || a.kind != b.kind {
+                    continue;
+                }
+                if digit_sets[i] != digit_sets[j] {
+                    continue;
+                }
+                let (Some(va), Some(vb)) = (vectors.get(&a.id), vectors.get(&b.id)) else {
+                    continue;
+                };
+                if va.len() != vb.len() {
+                    continue;
+                }
+                let cosine: f64 = va.iter().zip(vb.iter()).map(|(x, y)| *x as f64 * *y as f64).sum();
+                let inter = token_sets[i].intersection(&token_sets[j]).count() as f64;
+                let union = token_sets[i].union(&token_sets[j]).count() as f64;
+                let jaccard = if union > 0.0 { inter / union } else { 0.0 };
+                if cosine >= SEMANTIC_DEDUPE_COSINE && jaccard >= SEMANTIC_DEDUPE_JACCARD {
+                    let (ra, rb) = (find(&mut parent, i), find(&mut parent, j));
+                    if ra != rb {
+                        parent[rb.max(ra)] = rb.min(ra);
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..eligible.len() {
+            let root = find(&mut parent, i);
+            groups.entry(root).or_default().push(i);
+        }
+        let mut merged: Vec<Value> = Vec::new();
+        let mut group_list: Vec<Vec<usize>> =
+            groups.into_values().filter(|g| g.len() > 1).collect();
+        group_list.sort_by_key(|g| eligible[g[0]].id.clone());
+        for group in group_list {
+            let keeper_idx = *group
+                .iter()
+                .max_by(|&&x, &&y| {
+                    let (a, b) = (&eligible[x], &eligible[y]);
+                    a.trust
+                        .cmp(&b.trust)
+                        .then(a.reinforcement_count.cmp(&b.reinforcement_count))
+                        .then(a.last_seen_at.cmp(&b.last_seen_at))
+                        .then(a.recorded_at.cmp(&b.recorded_at))
+                        .then(b.id.cmp(&a.id))
+                })
+                .unwrap();
+            let keeper = eligible[keeper_idx].clone();
+            for &idx in &group {
+                if idx == keeper_idx {
+                    continue;
+                }
+                let loser = eligible[idx].clone();
+                self.transfer_claim_credit(&keeper.id, &loser);
+                self.mark_superseded(&loser.id, &keeper.id);
+                merged.push(json!({
+                    "keeper": keeper.id,
+                    "merged": loser.id,
+                    "scope": keeper.scope,
+                    "kind": keeper.kind,
+                }));
+            }
+        }
+        merged
+    }
+
+    /// Contradiction flagging: same-key active claims whose maximal
+    /// versions conflict are flagged and reported undetermined. The
+    /// curator never picks a winner; bond and match already render
+    /// these as undetermined through annotate_undetermined.
+    fn curator_contradictions(&self) -> Vec<Value> {
+        let keyed = self.claims_where(
+            "WHERE status='active' AND key IS NOT NULL ORDER BY scope, key, id",
+            params![],
+        );
+        let mut groups: HashMap<(String, String), Vec<Claim>> = HashMap::new();
+        for cl in keyed {
+            groups
+                .entry((cl.scope.clone(), cl.key.clone().unwrap_or_default()))
+                .or_default()
+                .push(cl);
+        }
+        let mut keys: Vec<(String, String)> = groups.keys().cloned().collect();
+        keys.sort();
+        let mut out: Vec<Value> = Vec::new();
+        for (scope, key) in keys {
+            let group = &groups[&(scope.clone(), key.clone())];
+            let maximal: Vec<&Claim> = group
+                .iter()
+                .filter(|v| !group.iter().any(|o| dominates(o, v)))
+                .collect();
+            let conflict = maximal.len() > 1
+                && maximal
+                    .iter()
+                    .any(|v| normalize_text(&v.text) != normalize_text(&maximal[0].text));
+            for cl in group {
+                let flagged = conflict && maximal.iter().any(|m| m.id == cl.id);
+                self.set_claim_flag(&cl.id, "contradiction", flagged);
+            }
+            if conflict {
+                out.push(json!({
+                    "scope": scope,
+                    "key": key,
+                    "status": "undetermined",
+                    "claim_ids": maximal.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+                    "values": maximal.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        out
+    }
+
+    /// Recurrence promotion flags: claims restated across 3 or more
+    /// distinct sessions, and episodes recurring (near-identical
+    /// content) across 3 or more distinct sessions in one scope.
+    /// Flags only; the curator writes no claims of its own, so a
+    /// human or the next session model decides promotion.
+    fn curator_promotion_flags(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = Vec::new();
+        // Claims by distinct session count.
+        let session_counts: HashMap<String, i64> = {
+            let c = self.conn.lock().unwrap();
+            let mut map = HashMap::new();
+            if let Ok(mut stmt) =
+                c.prepare("SELECT claim_id, COUNT(DISTINCT session) FROM claim_sessions GROUP BY claim_id")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for (id, n) in rows.filter_map(|r| r.ok()) {
+                        map.insert(id, n);
+                    }
+                }
+            }
+            map
+        };
+        let active = self.claims_where("WHERE status='active' ORDER BY id", params![]);
+        for cl in &active {
+            let sessions = session_counts.get(&cl.id).copied().unwrap_or(0);
+            let flagged = sessions >= PROMOTION_SESSIONS;
+            self.set_claim_flag(&cl.id, "promotion_candidate", flagged);
+            if flagged {
+                out.push(json!({
+                    "kind": "claim",
+                    "id": cl.id,
+                    "scope": cl.scope,
+                    "claim_kind": cl.kind,
+                    "sessions": sessions,
+                    "reinforcement_count": cl.reinforcement_count,
+                    "text": cap_chars(&cl.text, 200),
+                }));
+            }
+        }
+        // Episodes recurring across sessions, grouped within scope.
+        #[derive(Clone)]
+        struct Ep {
+            id: String,
+            scope: String,
+            session: Option<String>,
+            summary: String,
+            raw: String,
+        }
+        let episodes: Vec<Ep> = {
+            let c = self.conn.lock().unwrap();
+            let mut rows_out = Vec::new();
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT id, scope, session, summary, raw FROM episodes
+                 ORDER BY recorded_at DESC, id ASC LIMIT 500",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok(Ep {
+                        id: r.get(0)?,
+                        scope: r.get(1)?,
+                        session: r.get(2)?,
+                        summary: r.get(3)?,
+                        raw: r.get(4)?,
+                    })
+                }) {
+                    rows_out = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+            rows_out
+        };
+        let ep_ids: HashSet<String> = episodes.iter().map(|e| e.id.clone()).collect();
+        let vectors = self.first_chunk_vectors("episode", &ep_ids);
+        let mut parent: Vec<usize> = (0..episodes.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for i in 0..episodes.len() {
+            for j in (i + 1)..episodes.len() {
+                let (a, b) = (&episodes[i], &episodes[j]);
+                if a.scope != b.scope {
+                    continue;
+                }
+                let same_summary = !a.summary.trim().is_empty()
+                    && normalize_text(&a.summary) == normalize_text(&b.summary);
+                let cosine = match (vectors.get(&a.id), vectors.get(&b.id)) {
+                    (Some(va), Some(vb)) if va.len() == vb.len() => {
+                        va.iter().zip(vb.iter()).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>()
+                    }
+                    _ => 0.0,
+                };
+                if same_summary || cosine >= SEMANTIC_DEDUPE_COSINE {
+                    let (ra, rb) = (find(&mut parent, i), find(&mut parent, j));
+                    if ra != rb {
+                        parent[rb.max(ra)] = rb.min(ra);
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..episodes.len() {
+            let root = find(&mut parent, i);
+            groups.entry(root).or_default().push(i);
+        }
+        let mut flagged_episodes: HashSet<String> = HashSet::new();
+        let mut group_list: Vec<Vec<usize>> = groups.into_values().collect();
+        group_list.sort_by_key(|g| episodes[g[0]].id.clone());
+        for group in group_list {
+            let sessions: HashSet<&str> = group
+                .iter()
+                .filter_map(|&i| episodes[i].session.as_deref())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if sessions.len() as i64 >= PROMOTION_SESSIONS {
+                let first = &episodes[group[0]];
+                let snippet = if first.summary.trim().is_empty() {
+                    cap_chars(&first.raw, 200)
+                } else {
+                    cap_chars(&first.summary, 200)
+                };
+                for &i in &group {
+                    flagged_episodes.insert(episodes[i].id.clone());
+                }
+                out.push(json!({
+                    "kind": "episode",
+                    "episode_ids": group.iter().map(|&i| episodes[i].id.clone()).collect::<Vec<_>>(),
+                    "scope": first.scope,
+                    "sessions": sessions.len(),
+                    "text": snippet,
+                }));
+            }
+        }
+        for ep in &episodes {
+            self.set_episode_flag(&ep.id, "promotion_candidate", flagged_episodes.contains(&ep.id));
+        }
+        out
+    }
+
+    /// Decay demotion: cold soft claims (not seen for 90+ days,
+    /// never opened, never reinforced) are flagged decay_demoted,
+    /// which sinks them in bond order and match ranking. Constraints
+    /// and profile claims never decay; rules, corrections, and media
+    /// are exempt too. Demotion is not deletion: explicit recall is
+    /// unaffected, and reinforcement or an open clears it next run.
+    fn curator_decay(&self) -> (Vec<String>, usize) {
+        let now = now_ms();
+        let cold_before = now - DECAY_COLD_DAYS * 86_400_000;
+        let active = self.claims_where("WHERE status='active' ORDER BY id", params![]);
+        let opened_map: HashMap<String, i64> = {
+            let c = self.conn.lock().unwrap();
+            let mut map = HashMap::new();
+            if let Ok(mut stmt) = c.prepare("SELECT id, opened FROM claims") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for (id, n) in rows.filter_map(|r| r.ok()) {
+                        map.insert(id, n);
+                    }
+                }
+            }
+            map
+        };
+        let mut demoted: Vec<String> = Vec::new();
+        let mut cleared = 0usize;
+        for cl in &active {
+            let profile = cl
+                .key
+                .as_deref()
+                .map(|k| k == "profile" || k.starts_with("profile.") || k.starts_with("user.profile"))
+                .unwrap_or(false);
+            let eligible = matches!(cl.kind.as_str(), "preference" | "fact" | "decision") && !profile;
+            let last_seen = cl.last_seen_at.max(cl.recorded_at);
+            let cold = eligible
+                && last_seen < cold_before
+                && cl.reinforcement_count <= 1
+                && opened_map.get(&cl.id).copied().unwrap_or(0) == 0;
+            let was = cl.curator_flags.iter().any(|f| f == "decay_demoted");
+            if cold && !was {
+                self.set_claim_flag(&cl.id, "decay_demoted", true);
+            } else if !cold && was {
+                self.set_claim_flag(&cl.id, "decay_demoted", false);
+                cleared += 1;
+            }
+            if cold {
+                demoted.push(cl.id.clone());
+            }
+        }
+        (demoted, cleared)
+    }
+
+    /// Extractive episode compression: episodes whose raw text is
+    /// over the cap are replaced by a verbatim extract (whole
+    /// sentences from the original, selected by token centrality
+    /// and position, restored to original order, capped). No model,
+    /// no paraphrase: every kept sentence is a substring of the
+    /// original. Deterministic for the same input.
+    fn curator_compress_episodes(&self) -> (usize, usize) {
+        let episodes: Vec<(String, String, String, String, Option<String>, i64)> = {
+            let c = self.conn.lock().unwrap();
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT id, summary, raw, scope, session, recorded_at FROM episodes
+                 WHERE length(raw) > ?1 ORDER BY recorded_at ASC, id ASC LIMIT 200",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![EPISODE_RAW_CAP_CHARS as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                }) {
+                    out = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+            out
+        };
+        let mut compressed_count = 0usize;
+        let mut bytes_saved = 0usize;
+        for (id, summary, raw, scope, session, recorded_at) in episodes {
+            let extract = extractive_compress(&raw, EPISODE_COMPRESSED_CAP_CHARS);
+            if extract.len() >= raw.len() {
+                continue;
+            }
+            bytes_saved += raw.len() - extract.len();
+            {
+                let c = self.conn.lock().unwrap();
+                let _ = c.execute(
+                    "UPDATE episodes SET raw=?1 WHERE id=?2",
+                    params![extract, id],
+                );
+                let _ = c.execute("DELETE FROM episodes_fts WHERE id=?1", params![id]);
+                let _ = c.execute(
+                    "INSERT INTO episodes_fts(id, summary, raw) VALUES(?1,?2,?3)",
+                    params![id, summary, extract],
+                );
+            }
+            let cand = episode_candidate(
+                id.clone(),
+                summary,
+                extract,
+                scope,
+                0.5,
+                0,
+                0,
+                recorded_at,
+                String::new(),
+                session,
+            );
+            self.index_doc("episode", &id, &cand.chunk_texts());
+            compressed_count += 1;
+        }
+        (compressed_count, bytes_saved)
+    }
+
+    /// Persisted curator state for hash-gated no-op reports and
+    /// doctor: flags already written by the last changed run.
+    fn curator_persisted_summary(&self) -> Value {
+        let c = self.conn.lock().unwrap();
+        let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+        let mut promotion: Vec<Value> = Vec::new();
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT id, scope, kind, text FROM claims
+             WHERE status='active' AND curator_flags LIKE '%promotion_candidate%' ORDER BY id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(json!({
+                    "kind": "claim",
+                    "id": r.get::<_, String>(0)?,
+                    "scope": r.get::<_, String>(1)?,
+                    "claim_kind": r.get::<_, String>(2)?,
+                    "text": cap_chars(&r.get::<_, String>(3)?, 200),
+                }))
+            }) {
+                promotion.extend(rows.filter_map(|r| r.ok()));
+            }
+        }
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT id, scope, summary FROM episodes
+             WHERE curator_flags LIKE '%promotion_candidate%' ORDER BY id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(json!({
+                    "kind": "episode",
+                    "episode_ids": [r.get::<_, String>(0)?],
+                    "scope": r.get::<_, String>(1)?,
+                    "text": cap_chars(&r.get::<_, String>(2)?, 200),
+                }))
+            }) {
+                promotion.extend(rows.filter_map(|r| r.ok()));
+            }
+        }
+        json!({
+            "contradictions": count("SELECT COUNT(*) FROM claims WHERE status='active' AND curator_flags LIKE '%contradiction%'"),
+            "decay_demoted": count("SELECT COUNT(*) FROM claims WHERE status='active' AND curator_flags LIKE '%decay_demoted%'"),
+            "promotion_flags": promotion,
+        })
+    }
+
+    /// Hash-gated deterministic curator, run on idle through the
+    /// existing consolidate call. Unchanged content (same day) is a
+    /// no-op. Otherwise: exact dedupe, semantic dedupe with
+    /// reinforcement transfer, contradiction flagging, recurrence
+    /// promotion flags at 3+ sessions, decay demotion of cold soft
+    /// claims, extractive episode compression, and bond core
+    /// regeneration. No cue words, no extra model: rules and the
+    /// existing Ternlight vectors only.
     pub fn consolidate(&self) -> Value {
         // Vector maintenance first: prune orphans and stale-model rows,
         // backfill missing chunk vectors (bounded). This runs even on
@@ -2510,7 +3643,13 @@ impl Engine {
                 .unwrap_or_default()
         };
         if hash == last {
-            return json!({ "changed": false, "hash": hash, "backfilled": backfilled, "pruned_vectors": pruned_vectors });
+            return json!({
+                "changed": false,
+                "hash": hash,
+                "backfilled": backfilled,
+                "pruned_vectors": pruned_vectors,
+                "curator": self.curator_persisted_summary(),
+            });
         }
         let mut deduped = 0usize;
         {
@@ -2518,21 +3657,32 @@ impl Engine {
             let _ = c.execute("DELETE FROM claims_fts WHERE id NOT IN (SELECT id FROM claims WHERE status IN ('active','superseded'))", []);
             let _ = c.execute("DELETE FROM notes_fts WHERE id NOT IN (SELECT id FROM notes)", []);
         }
-        // Collapse exact active duplicates (same scope+hash): keep oldest.
+        // Collapse exact active duplicates (same scope+norm_hash):
+        // keep oldest, transfer reinforcement and sessions. Media
+        // norm_hash carries the content hash, so different files
+        // with the same descriptor never collapse.
         let dupes = self.claims_where(
-            "WHERE status='active' AND (scope, norm_hash) IN (SELECT scope, norm_hash FROM claims WHERE status='active' GROUP BY scope, norm_hash HAVING COUNT(*)>1) ORDER BY recorded_at ASC",
+            "WHERE status='active' AND (scope, norm_hash) IN (SELECT scope, norm_hash FROM claims WHERE status='active' GROUP BY scope, norm_hash HAVING COUNT(*)>1) ORDER BY recorded_at ASC, id ASC",
             params![],
         );
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut keepers: HashMap<String, String> = HashMap::new();
         for cl in dupes {
-            let key = format!("{}|{}", cl.scope, normalize_text(&cl.text));
-            if seen.contains(&key) {
-                self.mark_superseded(&cl.id, "consolidate-dedupe");
+            let key = format!("{}|{}", cl.scope, cl.norm_hash);
+            if let Some(keeper_id) = keepers.get(&key).cloned() {
+                self.transfer_claim_credit(&keeper_id, &cl);
+                self.mark_superseded(&cl.id, &keeper_id);
                 deduped += 1;
             } else {
-                seen.insert(key);
+                keepers.insert(key, cl.id.clone());
             }
         }
+        // Curator passes, in a fixed order so the result is a
+        // function of the stored content, not of timing.
+        let semantic_merged = self.curator_semantic_dedupe();
+        let contradictions = self.curator_contradictions();
+        let promotion_flags = self.curator_promotion_flags();
+        let (decay_demoted, decay_cleared) = self.curator_decay();
+        let (episodes_compressed, compression_bytes_saved) = self.curator_compress_episodes();
         // Regenerate bond cores for every scope present.
         let scopes: Vec<String> = {
             let c = self.conn.lock().unwrap();
@@ -2561,7 +3711,24 @@ impl Engine {
                 params![new_hash],
             );
         }
-        json!({ "changed": true, "hash": new_hash, "deduped": deduped, "scopes": scopes, "backfilled": backfilled, "pruned_vectors": pruned_vectors })
+        json!({
+            "changed": true,
+            "hash": new_hash,
+            "deduped": deduped,
+            "scopes": scopes,
+            "backfilled": backfilled,
+            "pruned_vectors": pruned_vectors,
+            "curator": {
+                "semantic_deduped": semantic_merged.len(),
+                "semantic_merges": semantic_merged,
+                "contradictions": contradictions,
+                "promotion_flags": promotion_flags,
+                "decay_demoted": decay_demoted,
+                "decay_cleared": decay_cleared,
+                "episodes_compressed": episodes_compressed,
+                "compression_bytes_saved": compression_bytes_saved,
+            },
+        })
     }
 
     // ── import / export ─────────────────────────────────────────────
@@ -2634,6 +3801,45 @@ impl Engine {
                 skipped += 1;
                 continue;
             }
+            // Media claims round-trip with their reference.
+            if v["kind"].as_str() == Some("media") && v["media"].is_object() {
+                let m = &v["media"];
+                let input = MediaInput {
+                    descriptor: m["descriptor"].as_str().unwrap_or(&text).to_string(),
+                    media_kind: m["media_kind"].as_str().unwrap_or("other").to_string(),
+                    content_hash: m["content_hash"].as_str().unwrap_or("").to_string(),
+                    caption: m["caption"].as_str().map(str::to_string),
+                    filename: m["filename"].as_str().map(str::to_string),
+                    mime_type: m["mime_type"].as_str().map(str::to_string),
+                    path: m["path"].as_str().map(str::to_string),
+                    file_id: m["file_id"].as_str().map(str::to_string),
+                    album_id: m["album_id"].as_str().map(str::to_string),
+                    scope: v["scope"].as_str().unwrap_or(default_scope).to_string(),
+                    author_id: v["author_id"].as_str().map(str::to_string),
+                    session: v["session"].as_str().map(str::to_string),
+                    source: v["source"].as_str().unwrap_or("import").to_string(),
+                    trust: v["trust"].as_i64().unwrap_or(0),
+                    confidence: v["confidence"].as_f64().unwrap_or(0.9),
+                    recorded_at: v["recorded_at"].as_i64(),
+                    width: m["width"].as_i64(),
+                    height: m["height"].as_i64(),
+                    duration_ms: m["duration_ms"].as_i64(),
+                    size_bytes: m["size_bytes"].as_i64(),
+                    id: v["id"].as_str().map(str::to_string),
+                };
+                match self.media_put(&input) {
+                    Ok(out) => {
+                        if v["status"].as_str() == Some("superseded") {
+                            if let Some(id) = out["claim"]["id"].as_str() {
+                                self.mark_superseded(id, "import");
+                            }
+                        }
+                        inserted += 1;
+                    }
+                    Err(_) => skipped += 1,
+                }
+                continue;
+            }
             let input = ClaimInput {
                 kind: v["kind"].as_str().unwrap_or("fact").to_string(),
                 key: v["key"].as_str().map(|s| s.to_string()),
@@ -2677,7 +3883,13 @@ impl Engine {
         };
         let jsonl: String = claims
             .iter()
-            .map(|c| serde_json::to_string(c).unwrap_or_default())
+            .map(|c| {
+                let mut v = serde_json::to_value(c).unwrap_or(json!({}));
+                if let Some(media) = self.media_ref_for(&c.id) {
+                    v["media"] = serde_json::to_value(media).unwrap_or(json!(null));
+                }
+                v.to_string()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         if path.ends_with(".jsonl") {
@@ -2731,6 +3943,8 @@ impl Engine {
             "vectors": count("SELECT COUNT(*) FROM engine_vectors"),
             "vector_docs": count("SELECT COUNT(DISTINCT kind || ':' || id) FROM engine_vectors"),
             "bond_scopes": count("SELECT COUNT(*) FROM bond_docs"),
+            "media": count("SELECT COUNT(*) FROM media_refs"),
+            "media_active": count("SELECT COUNT(*) FROM media_refs m JOIN claims c ON c.id=m.claim_id WHERE c.status='active'"),
             "db_path": self.path,
             "protocol": PROTOCOL_VERSION,
         })
@@ -2769,6 +3983,18 @@ impl Engine {
             "semantic_strong_cosine": STRONG_COSINE,
             "semantic_unk_ratio_max": hybrid::UNK_RATIO_MAX,
             "vectors": c.query_row("SELECT COUNT(*) FROM engine_vectors", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+            "media": c.query_row("SELECT COUNT(*) FROM media_refs", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+            "curator": {
+                "semantic_dedupe_cosine": SEMANTIC_DEDUPE_COSINE,
+                "promotion_sessions": PROMOTION_SESSIONS,
+                "decay_cold_days": DECAY_COLD_DAYS,
+                "episode_raw_cap_chars": EPISODE_RAW_CAP_CHARS,
+                "episode_compressed_cap_chars": EPISODE_COMPRESSED_CAP_CHARS,
+                "contradiction_claims": c.query_row("SELECT COUNT(*) FROM claims WHERE status='active' AND curator_flags LIKE '%contradiction%'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "decay_demoted_claims": c.query_row("SELECT COUNT(*) FROM claims WHERE status='active' AND curator_flags LIKE '%decay_demoted%'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "promotion_candidate_claims": c.query_row("SELECT COUNT(*) FROM claims WHERE status='active' AND curator_flags LIKE '%promotion_candidate%'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+                "promotion_candidate_episodes": c.query_row("SELECT COUNT(*) FROM episodes WHERE curator_flags LIKE '%promotion_candidate%'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+            },
             "episodes": c.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
             "tiers": [tier_budget("small"), tier_budget("standard"), tier_budget("large")],
         })
@@ -2793,4 +4019,127 @@ pub fn extract_manual(bond_md: &str) -> String {
         }
     }
     out.join("\n").trim().to_string()
+}
+
+/// Merge a re-sent descriptor into the stored one: new segments are
+/// appended, repeats dropped, capped so a file re-sent forever does
+/// not grow the claim without bound. Deterministic.
+fn merge_descriptor(existing: &str, incoming: &str) -> String {
+    let mut parts: Vec<String> = existing.split(" | ").map(str::to_string).collect();
+    for seg in incoming.split(" | ") {
+        let seg = seg.trim();
+        if !seg.is_empty() && !parts.iter().any(|p| p.trim() == seg) {
+            parts.push(seg.to_string());
+        }
+    }
+    let joined = parts.join(" | ");
+    cap_chars(&joined, FIELD_TEXT_MAX_CHARS)
+}
+
+/// FNV-1a 64 over file bytes, streamed. A dedupe hash, not a
+/// security hash; harnesses that already hashed the file should
+/// pass their own content_hash.
+fn hash_file_fnv(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for b in &buf[..n] {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(format!("fnv1a64:{hash:016x}"))
+}
+
+/// Verbatim extractive compression: split into sentences, score by
+/// token centrality within the document plus a small early-position
+/// bonus, keep the best sentences that fit the cap, restore
+/// original order. Every kept sentence is a substring of the input.
+/// A single over-cap sentence is cut at the cap, still verbatim.
+pub fn extractive_compress(raw: &str, cap: usize) -> String {
+    let sentences = split_sentences(raw);
+    if sentences.len() <= 1 {
+        return cap_chars(raw.trim(), cap);
+    }
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for tok in matcher::tokenize(raw) {
+        *freq.entry(tok).or_insert(0) += 1;
+    }
+    let mut scored: Vec<(usize, f64, &str)> = sentences
+        .iter()
+        .enumerate()
+        .map(|(i, sent)| {
+            let tokens = matcher::tokenize(sent);
+            // Sorted distinct tokens: float summation order must not
+            // depend on hash iteration, or ties break differently
+            // between runs and the extract is not deterministic.
+            let mut distinct: Vec<&String> = tokens.iter().collect();
+            distinct.sort();
+            distinct.dedup();
+            let centrality: f64 = distinct
+                .iter()
+                .map(|t| (*freq.get(*t).unwrap_or(&0) as f64).ln_1p())
+                .sum::<f64>()
+                / (tokens.len().max(1) as f64).sqrt();
+            let position = if i < 3 { 0.5 } else { 0.0 };
+            (i, centrality + position, sent.as_str())
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    let mut kept: Vec<(usize, &str)> = Vec::new();
+    let mut used = 0usize;
+    for (i, _, sent) in scored {
+        let cost = sent.chars().count() + 1;
+        if used + cost > cap {
+            continue;
+        }
+        used += cost;
+        kept.push((i, sent));
+    }
+    if kept.is_empty() {
+        return cap_chars(sentences[0].trim(), cap);
+    }
+    kept.sort_by_key(|(i, _)| *i);
+    kept.iter().map(|(_, s)| *s).collect::<Vec<_>>().join("\n")
+}
+
+fn split_sentences(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    for (i, ch) in chars.iter().enumerate() {
+        current.push(*ch);
+        let boundary = match ch {
+            '\n' => true,
+            '.' | '!' | '?' => {
+                chars
+                    .get(i + 1)
+                    .map(|next| next.is_whitespace())
+                    .unwrap_or(true)
+            }
+            _ => false,
+        };
+        if boundary {
+            let trimmed = current.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+            current.clear();
+        }
+    }
+    let trimmed = current.trim().to_string();
+    if !trimmed.is_empty() {
+        out.push(trimmed);
+    }
+    out
 }

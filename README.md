@@ -1,6 +1,6 @@
 # memrie
 
-[![Version](https://img.shields.io/badge/version-0.6.0-blue)](https://github.com/EmperorMK/memrie)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue)](https://github.com/EmperorMK/memrie)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org)
 
@@ -18,7 +18,7 @@ Install the prebuilt binary (Linux amd64 and arm64):
 The installer reads `releases/latest`, downloads the build for your
 platform, verifies its sha256 against the release manifest, and installs to
 `~/.local/bin/memrie`. Pin a version with
-`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.6.0`, or pass
+`curl -fsSL https://memrie.auxlo.xyz/install.sh | sh -s -- 0.7.0`, or pass
 `--no-modify-path` to leave your shell profile alone. There is no macOS
 build yet.
 
@@ -32,7 +32,7 @@ recall fuses SQLite FTS5 BM25 with local semantic vectors, so
 still land:
 
     $ memrie --version
-    memrie 0.6.0
+    memrie 0.7.0
     $ memrie memory semantic --add "User prefers direct answers"
     {
       "id": "1ddc313c3588ccf9"
@@ -162,10 +162,45 @@ for harnesses that want Memrie as their memory engine:
     {"id":3,"method":"bond","params":{"scope":"owner","tier":"small"}}
     {"id":4,"method":"match","params":{"query":"push approval","scope":"group:42","tier":"standard","shown":[]}}
 
-Methods: `hello`, `harvest`, `claim`, `bond`, `bond_manual`, `match`,
-`hot_delta`, `forget`, `recall`, `consolidate`, `note`, `note_page`,
-`notes`, `episode`, `import`, `export`, `stats`, `doctor`. Protocol
-version is in the `hello` result.
+Methods: `hello`, `harvest`, `claim`, `media_put`, `bond`,
+`bond_manual`, `match`, `hot_delta`, `forget`, `recall`,
+`consolidate`, `note`, `note_page`, `notes`, `episode`, `import`,
+`export`, `stats`, `doctor`. Protocol version is in the `hello`
+result; `media_put` is additive in protocol 1, so older clients are
+unaffected.
+
+Media is remembered as a descriptor claim. `media_put` takes a
+searchable descriptor (caption, filename, transcript, or a
+description the session model wrote), the media kind, a content
+hash, scope, author, and a reference (local path and/or provider
+file id, plus album id, mime type, dimensions, duration, and size
+when known). The descriptor is FTS-indexed and embedded like any
+claim, so paraphrase retrieval finds the file by meaning, and
+`match`/`recall` hits on media claims carry a `media` reference the
+harness can reattach. The file itself never enters context or the
+bond. Dedupe is by scope and content hash: the same file re-sent in
+one scope reinforces the one claim and merges new descriptor text,
+while the same hash in another scope is a separate claim under the
+same isolation rules. `forget` by claim id, content hash, or text
+deletes the reference, and the local file when no remaining
+reference in any scope points at it.
+
+Consolidation is a deterministic curator, hash-gated so unchanged
+content is a no-op, with no cue words and no extra model. It
+collapses exact duplicates, merges near-identical unkeyed soft
+claims by embedding cosine with a token-overlap guard (constraints,
+rules, corrections, media, and keyed claims never merge silently;
+the keeper inherits reinforcement count, last-seen time, and
+sessions), flags same-key contradictions as undetermined instead of
+picking a winner, flags claims and episodes recurring across three
+or more sessions as promotion candidates for the next session model
+to judge, demotes cold soft claims unseen for 90 days in bond order
+and match ranking (constraints and profile claims never decay, and
+explicit recall is never demoted), and compresses over-cap episode
+raw text to a verbatim extractive selection of its own sentences,
+capped and deterministic. The `consolidate` result reports every
+merge, contradiction, promotion flag, demotion, and compression;
+`doctor` reports the thresholds and flag counts.
 
 Typed claims (rule, correction, decision, preference, fact,
 constraint) carry provenance, trust, confidence, and supersession;
@@ -248,7 +283,7 @@ Tools: `memrie_build_context`, `memrie_cache_lookup`, `memrie_cache_store`,
 
 - Ids are FNV-1a 64-bit hex. Dedup is by normalized text, so the same fact
   added twice bumps its recall count instead of duplicating.
-- `serve` health reports the binary version (`0.6.0`).
+- `serve` health reports the binary version (`0.7.0`).
 - Rust rewrite of `memrie-cli` 0.2.x. Existing `memrie.db` files open
   as-is: the embeddings table and cache model stamp are additive, and
   stored vectors are stamped by model so swapping embedders rebuilds

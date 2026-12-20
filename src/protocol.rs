@@ -11,10 +11,10 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::embedder::Embedder;
-use crate::engine::{tier_budget, ClaimInput, Engine, PROTOCOL_VERSION};
+use crate::engine::{tier_budget, ClaimInput, Engine, MediaInput, PROTOCOL_VERSION};
 
 pub const METHODS: &[&str] = &[
-    "hello", "harvest", "claim", "bond", "bond_manual", "match", "hot_delta",
+    "hello", "harvest", "claim", "media_put", "bond", "bond_manual", "match", "hot_delta",
     "forget", "recall", "consolidate", "note", "note_page", "notes", "episode",
     "import", "export", "stats", "doctor",
 ];
@@ -95,6 +95,52 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
                     crate::engine::InsertOutcome::Retired => json!({"retired": true}),
                 },
             }))
+        }
+        // Additive in protocol 1: clients that never send media_put
+        // are unaffected, and match/recall hits only gain a media
+        // field on media descriptor claims.
+        "media_put" => {
+            let opt = |keys: &[&str]| -> Option<String> {
+                keys.iter()
+                    .find_map(|k| p.get(k).and_then(|v| v.as_str()))
+                    .filter(|v| !v.trim().is_empty())
+                    .map(str::to_string)
+            };
+            let descriptor = opt(&["descriptor", "description", "transcript", "text"])
+                .unwrap_or_default();
+            let input = MediaInput {
+                descriptor,
+                media_kind: opt(&["media_kind", "kind"]).unwrap_or_else(|| "other".into()),
+                content_hash: opt(&["content_hash", "hash", "sha256"]).unwrap_or_default(),
+                caption: opt(&["caption"]),
+                filename: opt(&["filename", "name"]),
+                mime_type: opt(&["mime_type", "mime"]),
+                path: opt(&["path", "storage_path"]),
+                file_id: opt(&["file_id", "telegram_file_id"]),
+                album_id: opt(&["album_id"]),
+                scope: scope_of(p).to_string(),
+                author_id: opt(&["author_id", "author", "sender_id", "sender"]),
+                session: opt(&["session"]),
+                source: opt(&["source"]).unwrap_or_else(|| "media".into()),
+                trust: p.get("trust").and_then(|v| v.as_i64()).unwrap_or(0),
+                confidence: p.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.9),
+                recorded_at: p
+                    .get("recorded_at")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| p.get("timestamp").and_then(|v| v.as_i64())),
+                width: p.get("width").and_then(|v| v.as_i64()),
+                height: p.get("height").and_then(|v| v.as_i64()),
+                duration_ms: p
+                    .get("duration_ms")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| p.get("duration").and_then(|v| v.as_i64()).map(|d| d * 1000)),
+                size_bytes: p
+                    .get("size_bytes")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| p.get("size").and_then(|v| v.as_i64())),
+                id: opt(&["id", "claim_id"]),
+            };
+            engine.media_put(&input)
         }
         "bond" => Ok(engine.bond(scope_of(p), tier_of(p))),
         "bond_manual" => {
