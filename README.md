@@ -53,8 +53,8 @@ Keyed facts answer with certainty or say so. A dated value and an undated
 conflicting value at equal trust do not determine an answer, so Memrie
 returns both instead of picking a winner by arrival order:
 
-    $ memrie fact set --key user.city --value Lagos --source user --trust 10 --valid-from 2026-01-01
-    $ memrie fact set --key user.city --value Abuja --source user --trust 10
+    $ memrie fact set --key user.city --value Berlin --source user --trust 10 --valid-from 2026-01-01
+    $ memrie fact set --key user.city --value Munich --source user --trust 10
     $ memrie fact get --key user.city
     {
       "scope": "",
@@ -63,26 +63,29 @@ returns both instead of picking a winner by arrival order:
       "value": null,
       "reason": "maximal versions conflict and none dominates the others under trust and valid time, so the stored evidence does not determine a single value",
       "evidence": [
-        { "value": "Lagos", "tombstone": false, "source": "user", "trust": 10, "valid_from": 1767225600 },
-        { "value": "Abuja", "tombstone": false, "source": "user", "trust": 10, "valid_from": null }
+        { "value": "Berlin", "tombstone": false, "source": "user", "trust": 10, "valid_from": 1767225600 },
+        { "value": "Munich", "tombstone": false, "source": "user", "trust": 10, "valid_from": null }
       ]
     }
 
 Evidence entries also carry id, scope, key and recorded_at, trimmed here
 for width. A higher-trust dated write settles it:
 
-    $ memrie fact set --key user.city --value Lagos --source user --trust 20 --valid-from 2026-06-01
+    $ memrie fact set --key user.city --value Toronto --source user --trust 20 --valid-from 2026-06-01
     $ memrie fact get --key user.city
     {
       "scope": "",
       "key": "user.city",
       "status": "determined",
-      "value": "Lagos",
+      "value": "Toronto",
       "reason": "one maximal version",
       "evidence": [
-        { "value": "Lagos", "tombstone": false, "source": "user", "trust": 20, "valid_from": 1780272000 }
+        { "value": "Toronto", "tombstone": false, "source": "user", "trust": 20, "valid_from": 1780272000 }
       ]
     }
+
+City examples rotate through Lagos, Berlin, Toronto, Tokyo and Sydney;
+any value works the same way.
 
 ## Certain answers
 
@@ -213,7 +216,7 @@ in consolidation.
     memrie memory semantic --add "User prefers direct answers"
     memrie memory semantic --search "communication style preference"
     memrie memory episodic --search "deploy failure"
-    memrie fact set --key user.city --value Lagos --source user --trust 10 --valid-from 2026-01-01
+    memrie fact set --key user.city --value Tokyo --source user --trust 10 --valid-from 2026-01-01
     memrie fact get --key user.city
     memrie fact delete --key user.city --source user --trust 10 --valid-from 2026-06-01
     memrie fact history --key user.city

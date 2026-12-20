@@ -37,10 +37,10 @@ fn date(s: &str) -> Option<i64> {
 fn single_version_determined() {
     let path = temp_db("single");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Berlin", "user", 10, date("2026-01-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "determined");
-    assert_eq!(a.value.as_deref(), Some("Lagos"));
+    assert_eq!(a.value.as_deref(), Some("Berlin"));
     assert_eq!(a.evidence.len(), 1);
     let _ = std::fs::remove_file(&path);
 }
@@ -59,11 +59,11 @@ fn missing_key_not_stored() {
 fn equal_trust_later_valid_from_wins() {
     let path = temp_db("later-valid");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2025-01-01"));
-    mem.set("", "user.city", "Abuja", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Tokyo", "user", 10, date("2025-01-01"));
+    mem.set("", "user.city", "Melbourne", "user", 10, date("2026-01-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "determined");
-    assert_eq!(a.value.as_deref(), Some("Abuja"));
+    assert_eq!(a.value.as_deref(), Some("Melbourne"));
     assert_eq!(a.evidence.len(), 1);
     let _ = std::fs::remove_file(&path);
 }
@@ -72,11 +72,11 @@ fn equal_trust_later_valid_from_wins() {
 fn higher_trust_older_beats_lower_trust_newer() {
     let path = temp_db("trust-wins");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2025-01-01"));
+    mem.set("", "user.city", "Sydney", "user", 10, date("2025-01-01"));
     mem.set("", "user.city", "Abuja", "hearsay", 1, date("2026-06-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "determined");
-    assert_eq!(a.value.as_deref(), Some("Lagos"));
+    assert_eq!(a.value.as_deref(), Some("Sydney"));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -85,7 +85,7 @@ fn undated_vs_dated_equal_trust_undetermined() {
     let path = temp_db("undated");
     let mem = keyed(&path);
     mem.set("", "user.city", "Lagos", "user", 10, date("2026-01-01"));
-    mem.set("", "user.city", "Abuja", "user", 10, None);
+    mem.set("", "user.city", "Munich", "user", 10, None);
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "undetermined");
     assert!(a.value.is_none());
@@ -97,8 +97,8 @@ fn undated_vs_dated_equal_trust_undetermined() {
 fn equal_trust_equal_valid_from_conflict_undetermined() {
     let path = temp_db("equal-valid");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2026-01-01"));
-    mem.set("", "user.city", "Abuja", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Berlin", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Vancouver", "user", 10, date("2026-01-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "undetermined");
     assert_eq!(a.evidence.len(), 2);
@@ -109,11 +109,11 @@ fn equal_trust_equal_valid_from_conflict_undetermined() {
 fn agreeing_maximal_versions_determined() {
     let path = temp_db("agreeing");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2026-01-01"));
-    mem.set("", "user.city", "Lagos", "user", 10, None);
+    mem.set("", "user.city", "Toronto", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Toronto", "user", 10, None);
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "determined");
-    assert_eq!(a.value.as_deref(), Some("Lagos"));
+    assert_eq!(a.value.as_deref(), Some("Toronto"));
     assert_eq!(a.evidence.len(), 2);
     let _ = std::fs::remove_file(&path);
 }
@@ -122,7 +122,7 @@ fn agreeing_maximal_versions_determined() {
 fn tombstone_maximal_not_stored() {
     let path = temp_db("tombstone");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2025-01-01"));
+    mem.set("", "user.city", "Tokyo", "user", 10, date("2025-01-01"));
     mem.delete("", "user.city", "user", 10, date("2026-01-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "not_stored");
@@ -136,7 +136,7 @@ fn tombstone_maximal_not_stored() {
 fn tombstone_vs_undated_value_undetermined() {
     let path = temp_db("tombstone-undated");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, None);
+    mem.set("", "user.city", "Sydney", "user", 10, None);
     mem.delete("", "user.city", "user", 10, date("2026-01-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "undetermined");
@@ -150,7 +150,7 @@ fn write_order_independence() {
     // the property newest-by-arrival violates.
     let versions: Vec<(&str, i64, Option<i64>)> = vec![
         ("Lagos", 10, date("2025-01-01")),
-        ("Abuja", 10, None),
+        ("Munich", 10, None),
         ("Kano", 1, date("2026-06-01")),
     ];
     let orders: Vec<Vec<usize>> = vec![vec![0, 1, 2], vec![2, 1, 0], vec![1, 2, 0]];
@@ -184,17 +184,17 @@ fn scope_isolation() {
     mem.set(
         "alice",
         "user.city",
-        "Lagos",
+        "Berlin",
         "user",
         10,
         date("2026-01-01"),
     );
-    mem.set("bob", "user.city", "Abuja", "user", 10, date("2026-01-01"));
+    mem.set("bob", "user.city", "Vancouver", "user", 10, date("2026-01-01"));
     assert_eq!(
         mem.get("alice", "user.city").value.as_deref(),
-        Some("Lagos")
+        Some("Berlin")
     );
-    assert_eq!(mem.get("bob", "user.city").value.as_deref(), Some("Abuja"));
+    assert_eq!(mem.get("bob", "user.city").value.as_deref(), Some("Vancouver"));
     assert_eq!(mem.get("", "user.city").status, "not_stored");
     let _ = std::fs::remove_file(&path);
 }
@@ -203,8 +203,8 @@ fn scope_isolation() {
 fn history_returns_all_versions() {
     let path = temp_db("history");
     let mem = keyed(&path);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2025-01-01"));
-    mem.set("", "user.city", "Abuja", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Toronto", "user", 10, date("2025-01-01"));
+    mem.set("", "user.city", "Osaka", "user", 10, date("2026-01-01"));
     mem.delete("", "user.city", "user", 10, date("2026-06-01"));
     let history = mem.history("", "user.city");
     assert_eq!(history.len(), 3);
@@ -239,10 +239,10 @@ fn v02_database_opens_and_keyed_facts_work() {
     }
     let store: Arc<dyn Store> = Arc::new(SqliteStore::new(path.to_str().unwrap()));
     let mem = KeyedMemory::new(store);
-    mem.set("", "user.city", "Lagos", "user", 10, date("2026-01-01"));
+    mem.set("", "user.city", "Tokyo", "user", 10, date("2026-01-01"));
     let a = mem.get("", "user.city");
     assert_eq!(a.status, "determined");
-    assert_eq!(a.value.as_deref(), Some("Lagos"));
+    assert_eq!(a.value.as_deref(), Some("Tokyo"));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -252,17 +252,17 @@ fn context_never_presents_undetermined_as_settled() {
     let memrie = Memrie::from_db(path.to_str().unwrap());
     memrie
         .keyed
-        .set("", "user.city", "Lagos", "user", 10, date("2026-01-01"));
+        .set("", "user.city", "Sydney", "user", 10, date("2026-01-01"));
     memrie.keyed.set("", "user.city", "Abuja", "user", 10, None);
     memrie
         .keyed
-        .set("", "user.name", "Emperor", "user", 10, date("2026-01-01"));
+        .set("", "user.name", "Alex", "user", 10, date("2026-01-01"));
     let packet = memrie.build_context(&BuildInput {
         query: "where do I live?".to_string(),
         ..Default::default()
     });
     assert!(
-        packet.prompt.contains("user.name = Emperor"),
+        packet.prompt.contains("user.name = Alex"),
         "determined fact should enter as a fact:\n{}",
         packet.prompt
     );

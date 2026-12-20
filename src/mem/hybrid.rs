@@ -228,7 +228,8 @@ pub fn dominant_script(text: &str) -> Option<Script> {
 }
 
 /// True only when both sides have a dominant script and they differ.
-/// Latin-extended text (Yoruba, Hausa, Igbo diacritics) is Latin here,
+/// Latin-extended text (Yoruba, Vietnamese, Polish, Turkish or Maori
+/// diacritics, for example) is Latin here,
 /// so it matches English docs; the UNK guard judges representability.
 pub fn script_mismatch(a: Option<Script>, b: Option<Script>) -> bool {
     matches!((a, b), (Some(x), Some(y)) if x != y)
