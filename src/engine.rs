@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::embedder::{text_chunks, Embedder, TernlightEmbedder};
 use crate::matcher;
+use crate::memory_format;
 use crate::mem::hybrid::{
     self, MATCH_SEMANTIC_THRESHOLD, SEMANTIC_ONLY_CAP_SMALL, SEMANTIC_THRESHOLD, STRONG_COSINE,
 };
@@ -779,7 +780,16 @@ impl Engine {
             }
         }
         if claim.status != "forgotten" {
-            self.index_doc("claim", &claim.id, &[claim.text.clone()]);
+            self.index_doc(
+                "claim",
+                &claim.id,
+                &memory_format::claim_embedding_texts(
+                    &claim.kind,
+                    claim.key.as_deref(),
+                    &claim.text,
+                    &claim.status,
+                ),
+            );
         }
         self.record_claim_session(&claim.id, claim.session.as_deref(), claim.recorded_at);
 
@@ -1627,6 +1637,9 @@ struct Candidate {
     fields: Vec<(f64, String)>,
     chunk_seed: String,
     chunk_prefix: Option<String>,
+    /// Preformatted embedding units (structured atomic format for
+    /// claims); None means chunk the seed raw (notes, episodes).
+    embed_texts: Option<Vec<String>>,
     media: Option<MediaRef>,
     decay_demoted: bool,
     valid_from: Option<i64>,
@@ -1639,6 +1652,9 @@ impl Candidate {
     /// note or episode is scored by its own chunk, not diluted by
     /// mean-pooling the whole document.
     fn chunk_texts(&self) -> Vec<String> {
+        if let Some(units) = &self.embed_texts {
+            return units.clone();
+        }
         let seed = if self.chunk_seed.trim().is_empty() {
             self.text.as_str()
         } else {
@@ -1665,6 +1681,7 @@ fn cap_chars(text: &str, max: usize) -> String {
 fn claim_candidate(
     id: String,
     kind: String,
+    key: Option<String>,
     text: String,
     scope: String,
     status: String,
@@ -1681,6 +1698,7 @@ fn claim_candidate(
     valid_from: Option<i64>,
     valid_to: Option<i64>,
 ) -> Candidate {
+    let embed_texts = memory_format::claim_embedding_texts(&kind, key.as_deref(), &text, &status);
     Candidate {
         kind: "claim".to_string(),
         display_kind: kind,
@@ -1688,6 +1706,7 @@ fn claim_candidate(
         fields: vec![(matcher::FIELD_WEIGHT_CLAIM, cap_chars(&text, FIELD_TEXT_MAX_CHARS))],
         chunk_seed: cap_chars(&text, CHUNK_SEED_MAX_CHARS),
         chunk_prefix: None,
+        embed_texts: Some(embed_texts),
         text,
         scope,
         status,
@@ -1733,6 +1752,7 @@ fn note_candidate(
         ],
         chunk_seed: cap_chars(&body, CHUNK_SEED_MAX_CHARS),
         chunk_prefix: Some(name),
+        embed_texts: None,
         text,
         scope,
         status: "active".to_string(),
@@ -1784,6 +1804,7 @@ fn episode_candidate(
         ],
         chunk_seed: cap_chars(&format!("{summary}\n{raw}"), CHUNK_SEED_MAX_CHARS),
         chunk_prefix: None,
+        embed_texts: None,
         text,
         scope,
         status: "active".to_string(),
@@ -1822,7 +1843,7 @@ fn parse_iso_ms(at: &str) -> Option<i64> {
     Some(days * 86_400_000)
 }
 
-const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id, c.curator_flags, c.valid_from, c.valid_to, m.claim_id, m.media_kind, m.content_hash, m.descriptor, m.caption, m.filename, m.mime_type, m.path, m.file_id, m.album_id, m.scope, m.author_id, m.width, m.height, m.duration_ms, m.size_bytes, m.seen_count, m.created_at, m.last_seen_at";
+const CLAIM_CAND_COLS: &str = "c.id, c.kind, c.text, c.scope, c.status, c.source, c.trust, c.confidence, c.usage, c.opened, c.recorded_at, c.session, c.author_id, c.curator_flags, c.valid_from, c.valid_to, m.claim_id, m.media_kind, m.content_hash, m.descriptor, m.caption, m.filename, m.mime_type, m.path, m.file_id, m.album_id, m.scope, m.author_id, m.width, m.height, m.duration_ms, m.size_bytes, m.seen_count, m.created_at, m.last_seen_at, c.key";
 const CLAIM_MEDIA_JOIN: &str = "LEFT JOIN media_refs m ON m.claim_id = c.id";
 const NOTE_CAND_COLS: &str =
     "n.id, n.kind, n.name, n.body, n.scope, n.source, n.usage, n.opened, n.updated_at";
@@ -1856,7 +1877,7 @@ fn row_claim_candidate(r: &rusqlite::Row) -> rusqlite::Result<Candidate> {
         None => None,
     };
     Ok(claim_candidate(
-        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+        r.get(0)?, r.get(1)?, r.get(35)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
         r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
         media,
         parse_flags(&flags).iter().any(|f| f == "decay_demoted"),
@@ -3489,7 +3510,7 @@ impl Engine {
                     );
                 }
                 if merged_descriptor != claim.text {
-                    let chunks: Vec<String> = text_chunks(&merged_descriptor, MAX_CHUNKS_PER_DOC).into_iter().map(str::to_string).collect();
+                    let chunks = memory_format::claim_embedding_texts("media", None, &merged_descriptor, "active");
                     self.index_doc("claim", &claim_id, &chunks);
                 }
                 self.record_claim_session(&claim_id, input.session.as_deref(), recorded_at);
@@ -3546,7 +3567,7 @@ impl Engine {
         }
         // Descriptor embedding: chunked like notes and episodes, so a
         // long transcript is scored by its best chunk.
-        let chunks: Vec<String> = text_chunks(&descriptor, MAX_CHUNKS_PER_DOC).into_iter().map(str::to_string).collect();
+        let chunks = memory_format::claim_embedding_texts("media", None, &descriptor, "active");
         self.index_doc("claim", &id, &chunks);
         self.record_claim_session(&id, input.session.as_deref(), recorded_at);
         let claim = self.claims_where("WHERE id=?1", params![id]).into_iter().next();

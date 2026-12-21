@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::embedder::{Embedder, TernlightEmbedder};
 use crate::matcher;
+use crate::memory_format;
 use crate::mem::hybrid;
 use crate::store::{FactRow, Store};
 use crate::util::{fnv64, now_iso};
@@ -37,7 +38,15 @@ impl SemanticMemory {
         }
         let id = fnv64(text);
         self.store.semantic_insert(&id, text, source, &now_iso());
-        hybrid::index_row(&self.store, &self.embedder, "fact", &id, text);
+        // Raw text is stored for display and FTS; the embedding
+        // input is structured atomic format for the local model
+        // (its training shape). Remote embedders keep raw input.
+        if hybrid::semantic_guards_apply(&*self.embedder) {
+            let units = memory_format::fact_embedding_texts(text);
+            hybrid::index_texts(&self.store, &self.embedder, "fact", &id, &units);
+        } else {
+            hybrid::index_row(&self.store, &self.embedder, "fact", &id, text);
+        }
         id
     }
 
@@ -52,9 +61,22 @@ impl SemanticMemory {
         let fts_score: HashMap<String, f64> =
             fts.into_iter().map(|(row, bm25)| (row.id, bm25)).collect();
 
+        // Backfill embeds the same structured input the write path
+        // uses, so lazy re-embed after a stamp change matches.
+        let embed_texts: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                if hybrid::semantic_guards_apply(&*self.embedder) {
+                    memory_format::fact_embedding_texts(&r.text).join("\n")
+                } else {
+                    r.text.clone()
+                }
+            })
+            .collect();
         let items: Vec<(&str, &str)> = rows
             .iter()
-            .map(|r| (r.id.as_str(), r.text.as_str()))
+            .zip(embed_texts.iter())
+            .map(|(r, t)| (r.id.as_str(), t.as_str()))
             .collect();
         // Cosine guards (see mem::hybrid): short-query floor, query and
         // per-doc UNK/script checks, then relative drop-off and the

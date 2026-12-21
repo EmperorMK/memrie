@@ -269,7 +269,7 @@ fn vectors_backfill_for_pre_vector_database() {
     let hits = mem.recall("how do I get my cash back", 3);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, "old1");
-    // Vector persisted under the ternlight model stamp.
+    // Vector persisted under the starscribe-mini model stamp.
     let conn = rusqlite::Connection::open(&path).unwrap();
     let (model, dims): (String, i64) = conn
         .query_row(
@@ -278,7 +278,7 @@ fn vectors_backfill_for_pre_vector_database() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(model, "ternlight-mini-int4-v1");
+    assert_eq!(model, "starscribe-mini-int4-v3-vocabgrow-structured");
     assert_eq!(dims, 384);
     let _ = std::fs::remove_file(&path);
 }

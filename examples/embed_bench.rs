@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use memrie::embedder::{Embedder, TernlightEmbedder};
 use memrie::engine::{ClaimInput, Engine};
+use memrie::memory_format;
 use memrie::mem::semantic::SemanticMemory;
 use memrie::store::SqliteStore;
 
@@ -114,6 +115,29 @@ fn main() {
     let (h1, h3) = recall_at(&|s| hashed(s));
     println!("hashed baseline: recall@1 {}/20 recall@3 {}/20", h1, h3);
     let (t1, t3) = recall_at(&|s| tern.embed(s).unwrap());
+    // Structured docs, raw queries: the production shape after the
+    // memory_format patch (docs formatted, queries untouched).
+    let structured: Vec<String> = DOCS
+        .iter()
+        .map(|d| memory_format::fact_embedding_texts(d).join("\n"))
+        .collect();
+    let (s1, s3) = {
+        let dv: Vec<Vec<f64>> = structured.iter().map(|d| tern.embed(d).unwrap()).collect();
+        let (mut h1, mut h3) = (0, 0);
+        for (q, exp) in QUERIES {
+            let qv = tern.embed(q).unwrap();
+            let mut ranked: Vec<(f64, usize)> = dv
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (qv.iter().zip(v).map(|(a, b)| a * b).sum(), i))
+                .collect();
+            ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            if ranked[0].1 == exp { h1 += 1; }
+            if ranked[..3].iter().any(|r| r.1 == exp) { h3 += 1; }
+        }
+        (h1, h3)
+    };
+    println!("structured docs: recall@1 {}/20 recall@3 {}/20", s1, s3);
     println!(
         "ternlight mini:  recall@1 {}/20 recall@3 {}/20 dim={} cold_first_embed={:.1}ms",
         t1,

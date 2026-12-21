@@ -8,6 +8,7 @@ pub mod extract;
 pub mod keyed;
 pub mod mcp;
 pub mod matcher;
+pub mod memory_format;
 pub mod mem;
 pub mod serve;
 pub mod store;

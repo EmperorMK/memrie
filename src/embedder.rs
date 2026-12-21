@@ -96,7 +96,15 @@ impl Embedder for TernlightEmbedder {
     }
 
     fn model_id(&self) -> String {
-        "ternlight-mini-int4-v1".to_string()
+        // Starscribe-mini vocabgrow 2L (domain-adapted ternlight/mini
+        // fork, grown 46,364-token vocabulary), swapped in
+        // 2026-12-21; claims and facts embed in structured atomic
+        // format (memory_format), the shape the model was trained
+        // on. The stamp change is the migration: stored vectors
+        // under older ids are never scanned under this id, so rows
+        // re-embed lazily on first recall instead of mixing
+        // embedding spaces or formats.
+        "starscribe-mini-int4-v3-vocabgrow-structured".to_string()
     }
 
     fn wordpiece_unk_ratio(&self, text: &str) -> Option<f64> {

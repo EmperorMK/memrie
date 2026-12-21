@@ -6,22 +6,33 @@
 //
 // Cosine guards, calibrated in examples/cosine_calibration.rs through
 // the production int8 path (quantized query and doc vectors, dot times
-// scales). Measured 2026-12-19 on Ternlight mini:
-//   paraphrase positives (20)      min 0.130, median 0.445
-//   unrelated negatives (100)      median 0.053, p95 0.228, max 0.363,
-//                                  19/100 at or above 0.12, 8/100 at
+// scales), docs in structured atomic format, queries raw.
+// Recalibrated 2026-12-21 on starscribe-mini vocabgrow (46,364-token
+// vocabulary, structured docs), replacing the 2026-12-20
+// starscribe-mini raw-doc numbers:
+//   paraphrase positives (20)      min 0.153, median 0.386,
+//                                  20/20 at or above 0.12, 16/20 at
 //                                  or above 0.20
-//   in-corpus negatives (380)      median 0.048, p95 0.220,
-//                                  86/380 at or above 0.12, 24/380 at
-//                                  or above 0.20
-//   short-query negatives (100)    max 0.302, 0/100 at or above 0.35;
+//   unrelated negatives (100)      median 0.013, p95 0.188, max 0.434,
+//                                  19/100 at or above 0.10, 15/100 at
+//                                  or above 0.12, 5/100 at or above 0.20
+//   in-corpus negatives (380)      median 0.041, p95 0.202,
+//                                  99/380 at or above 0.10, 71/380 at
+//                                  or above 0.12, 20/380 at or above 0.20
+//   short-query negatives (100)    max 0.316, 0/100 at or above 0.35;
 //                                  the two short paraphrase positives
-//                                  sit at 0.428 and 0.511
-// No single floor separates the classes: 0.12 keeps every true
-// paraphrase and admits about a fifth of unrelated pairs, 0.20 cuts
-// false admission by more than half and loses the weakest paraphrase
-// (0.130). So the floor is split by surface and the flood is bounded
-// by relative guards instead of by the floor alone:
+//                                  sit at 0.417 and 0.463
+// Structured vocabgrow positives sit lower at the median than raw
+// starscribe-mini did, but the weakest true paraphrase rose from
+// 0.107 to 0.153, so the recall floor rises 0.10 to 0.12: every
+// positive still clears it and false admission falls on both
+// negative sets. The match floor stays 0.20: lowering it to 0.18
+// would admit two more positives but raise in-corpus false
+// admission from 20/380 to 28/380, noise auto-injection should not
+// carry. The short-query floor stays 0.35, still above every
+// measured short negative and below both short positives. The floor
+// is split by surface and the flood is bounded by relative guards
+// instead of by the floor alone:
 //   recall / explicit search   floor 0.12 (weak paraphrase survives)
 //   match / auto-injection     floor 0.20 (noise stays out of context)
 //   short query (<4 content tokens) floor 0.35 on either surface
@@ -31,11 +42,12 @@
 //     recall keeps its above-floor tail
 //   query or doc the WordPiece vocab cannot represent (UNK ratio over
 //     0.25) or written in a different script than the other side:
-//     semantic leg off for that pair, lexical leg untouched. Measured:
-//     Chinese UNK ratio 0.857, Cyrillic and Arabic tokenize cleanly
-//     (ratio 0) yet their cosines against English docs are meaningless
-//     (Arabic correct doc -0.056, unrelated doc 0.164), which is why
-//     the script check exists beside the UNK check.
+//     semantic leg off for that pair, lexical leg untouched. Measured
+//     on vocabgrow: Chinese UNK ratio 0.857, Cyrillic and Arabic
+//     tokenize cleanly (ratio 0) yet their cosines against English
+//     structured docs are meaningless (Arabic correct doc -0.078,
+//     unrelated doc 0.095), which is why the script check exists
+//     beside the UNK check.
 // All guard inputs are computed after scope filtering in the engine, so
 // out-of-scope rows cannot set the drop-off top, fill the cap, or leak.
 
@@ -46,27 +58,28 @@ use crate::embedder::Embedder;
 use crate::store::{quantize_i8, Store};
 
 /// Cosine floor for semantic admission on recall surfaces (explicit
-/// search, facts and episodes recall). Just under the weakest measured
-/// true paraphrase (0.130); the relative guards below, not this floor,
-/// bound the unrelated tail (19/100 unrelated pairs clear it).
+/// search, facts and episodes recall). Under the weakest measured
+/// true paraphrase on vocabgrow structured docs (0.153); the
+/// relative guards below, not this floor, bound the unrelated tail
+/// (15/100 unrelated pairs clear it).
 pub const SEMANTIC_THRESHOLD: f64 = 0.12;
 /// Cosine floor for semantic admission into the auto-injected match
-/// block. 19/20 paraphrase positives clear it; unrelated false
-/// admission falls from 19/100 to 8/100 and in-corpus from 86/380 to
-/// 24/380 against the recall floor.
+/// block. 16/20 paraphrase positives clear it; unrelated false
+/// admission falls from 15/100 to 5/100 and in-corpus from 71/380
+/// to 20/380 against the recall floor.
 pub const MATCH_SEMANTIC_THRESHOLD: f64 = 0.20;
 /// Queries with fewer than this many non-stopword tokens carry too
 /// little context for a low cosine to mean anything.
 pub const SHORT_QUERY_MIN_TOKENS: usize = 4;
 /// Floor for short queries on either surface. Short-query negatives
-/// maxed at 0.302 (0/100 at or above this), the short paraphrase
-/// positives sit at 0.428 and 0.511, so recall survives the raise.
+/// maxed at 0.316 (0/100 at or above this), the short paraphrase
+/// positives sit at 0.417 and 0.463, so recall survives the raise.
 pub const SHORT_QUERY_SEMANTIC_THRESHOLD: f64 = 0.35;
 /// A semantic-only hit (no lexical admission of its own) on an
 /// injection surface must sit within this much of the best
 /// guard-passing in-scope cosine. A
 /// strong top hit silences the topical tail under it; a weak top hit
-/// (the 0.130 paraphrase) still admits its own cluster.
+/// (the 0.153 paraphrase) still admits its own cluster.
 pub const RELATIVE_DROPOFF: f64 = 0.10;
 /// Small-tier cap on semantic-only hits per result block. Lexical hits
 /// never count against it, and a hit at or above STRONG_COSINE is
@@ -324,6 +337,37 @@ pub fn index_row(
     }
 }
 
+/// Embed several atomic units as one mean-pooled vector (the store
+/// keeps one vector per fact; the engine keeps one per chunk).
+pub fn index_texts(
+    store: &Arc<dyn Store>,
+    embedder: &Arc<dyn Embedder>,
+    kind: &str,
+    id: &str,
+    texts: &[String],
+) {
+    let mut acc: Vec<f64> = Vec::new();
+    for text in texts {
+        if let Ok(v) = embedder.embed(text) {
+            if acc.is_empty() {
+                acc = vec![0.0; v.len()];
+            }
+            if v.len() == acc.len() {
+                for (a, x) in acc.iter_mut().zip(v.iter()) {
+                    *a += *x;
+                }
+            }
+        }
+    }
+    if acc.is_empty() {
+        return;
+    }
+    let norm = acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let norm = if norm == 0.0 { 1.0 } else { norm };
+    let v32: Vec<f32> = acc.iter().map(|v| (*v / norm) as f32).collect();
+    store.embedding_put(kind, id, &embedder.model_id(), &v32);
+}
+
 pub fn query_vector(embedder: &Arc<dyn Embedder>, query: &str) -> Option<Vec<f32>> {
     embedder
         .embed(query)
@@ -341,13 +385,13 @@ mod tests {
         assert_eq!(effective_floor(SEMANTIC_THRESHOLD, 7), SEMANTIC_THRESHOLD);
         assert_eq!(effective_floor(MATCH_SEMANTIC_THRESHOLD, 4), MATCH_SEMANTIC_THRESHOLD);
         // Short queries face the raised floor on either surface; the
-        // measured short positives (0.428, 0.511) still clear it.
+        // measured short positives (0.417, 0.463) still clear it.
         assert_eq!(effective_floor(SEMANTIC_THRESHOLD, 3), SHORT_QUERY_SEMANTIC_THRESHOLD);
         assert_eq!(effective_floor(MATCH_SEMANTIC_THRESHOLD, 2), SHORT_QUERY_SEMANTIC_THRESHOLD);
-        assert!(SHORT_QUERY_SEMANTIC_THRESHOLD < 0.428);
-        // Weakest paraphrase positive (0.130) clears recall, not match.
-        assert!(admitted(None, Some(0.130), SEMANTIC_THRESHOLD));
-        assert!(!admitted(None, Some(0.130), MATCH_SEMANTIC_THRESHOLD));
+        assert!(SHORT_QUERY_SEMANTIC_THRESHOLD < 0.417);
+        // Weakest paraphrase positive (0.153) clears recall, not match.
+        assert!(admitted(None, Some(0.153), SEMANTIC_THRESHOLD));
+        assert!(!admitted(None, Some(0.153), MATCH_SEMANTIC_THRESHOLD));
     }
 
     #[test]
@@ -355,7 +399,7 @@ mod tests {
         assert!(within_dropoff(0.50, 0.585));
         assert!(!within_dropoff(0.40, 0.585));
         // A weak top hit admits its own cluster.
-        assert!(within_dropoff(0.130, 0.130));
+        assert!(within_dropoff(0.153, 0.153));
         assert!(semantic_only_cap_allows(0, 0.30));
         assert!(semantic_only_cap_allows(1, 0.30));
         assert!(!semantic_only_cap_allows(2, 0.30));

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use memrie::embedder::{Embedder, TernlightEmbedder};
 use memrie::engine::{ClaimInput, Engine};
 use memrie::matcher;
+use memrie::memory_format;
 use memrie::mem::hybrid;
 use memrie::mem::semantic::SemanticMemory;
 use memrie::store::{quantize_i8, SqliteStore};
@@ -45,7 +46,9 @@ fn hit_texts(result: &Value) -> Vec<String> {
 }
 
 /// Production cosine: int8-quantized vectors, dot times scales.
+/// The doc side embeds structured atomic format, as claims do.
 fn quantized_cosine(a: &str, b: &str) -> f64 {
+    let b = &memory_format::claim_embedding_texts("fact", None, b, "active").join("\n");
     let embedder = TernlightEmbedder::new();
     let va: Vec<f32> = embedder
         .embed(a)
@@ -101,7 +104,7 @@ const POOL: [&str; 20] = [
 
 #[test]
 fn weak_paraphrase_clears_recall_floor_not_match_floor() {
-    // Measured cosine 0.130: the weakest true paraphrase in the bench.
+    // Measured cosine 0.184 on vocabgrow structured docs: a weak true paraphrase.
     let e = engine();
     claim(
         &e,
@@ -165,8 +168,8 @@ fn short_query_faces_raised_floor() {
         "short query cos {cos:.3} must not semantic-admit: {recalled}"
     );
 
-    // The measured short paraphrase positive (cosine 0.511, two content
-    // tokens) still clears the raised floor.
+    // The measured short paraphrase positive (cosine 0.463 on vocabgrow
+    // structured docs, two content tokens) still clears the raised floor.
     let e = engine();
     claim(&e, "Refund policy: money returned within fourteen days");
     let recalled = e.recall("how do I get my cash back", "owner", "standard");
@@ -181,17 +184,18 @@ fn relative_dropoff_drops_semantic_tail() {
     let query = "he likes a dark theme with blue highlights";
     let target = "User prefers dark mode interface and blue accent colour";
     let top = quantized_cosine(query, target);
-    assert!(top > 0.55, "target cosine {top:.3}");
+    assert!(top > 0.45, "target cosine {top:.3}");
     // A semantic-only neighbour well above the floor but more than the
     // drop-off below the top cosine.
-    let tail = POOL
-        .iter()
-        .find(|doc| {
-            no_token_overlap(query, doc)
-                && (0.15..top - hybrid::RELATIVE_DROPOFF - 0.03)
-                    .contains(&quantized_cosine(query, doc))
-        })
-        .expect("pool must contain a tail doc in band");
+    // Structured-doc cosine measured 0.228 on vocabgrow: above the
+    // match floor, more than the drop-off below the 0.496 top.
+    let tail = "midnight colour scheme with cerulean edging chosen";
+    assert!(no_token_overlap(query, tail));
+    assert!(
+        (0.15..top - hybrid::RELATIVE_DROPOFF - 0.03).contains(&quantized_cosine(query, tail)),
+        "tail cosine {:.3}",
+        quantized_cosine(query, tail)
+    );
     let e = engine();
     claim(&e, target);
     claim(&e, tail);
@@ -234,7 +238,7 @@ fn small_tier_caps_semantic_only_hits() {
         .into_iter()
         .filter(|doc| no_token_overlap(query, doc))
         .map(|doc| (doc, quantized_cosine(query, doc)))
-        .filter(|(_, cos)| (0.40..0.50).contains(cos))
+        .filter(|(_, cos)| (0.26..0.35).contains(cos))
         .collect();
     assert!(
         selected.len() > hybrid::SEMANTIC_ONLY_CAP_SMALL,
@@ -275,10 +279,11 @@ fn small_tier_caps_semantic_only_hits() {
 
 #[test]
 fn cross_script_and_unk_pairs_get_no_semantic_admission() {
-    // Arabic query vs the refund doc measured cosine 0.164, above the
-    // recall floor, with no lexical overlap: only the script guard
-    // keeps it out. Arabic tokenizes with UNK ratio 0, so this also
-    // proves the script check is not redundant with UNK.
+    // Arabic query vs the refund doc measured cosine 0.095 on
+    // vocabgrow structured docs, with no lexical overlap. Arabic
+    // tokenizes with UNK ratio 0, so the script check is not
+    // redundant with UNK: its cosine against the correct English
+    // doc is -0.078, meaningless either way.
     let e = engine();
     claim(&e, "Refund policy: money returned within fourteen days");
     let recalled = e.recall(
@@ -289,7 +294,8 @@ fn cross_script_and_unk_pairs_get_no_semantic_admission() {
     assert_eq!(hit_texts(&recalled).len(), 0, "{recalled}");
 
     // Chinese query (UNK ratio 0.857) vs the dark-mode doc, measured
-    // cosine 0.139: query-side guard disables the leg.
+    // cosine 0.148, above the recall floor: query-side guard
+    // disables the leg.
     let e = engine();
     claim(
         &e,

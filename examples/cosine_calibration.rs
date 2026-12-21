@@ -1,4 +1,8 @@
-// Cosine floor calibration for the Ternlight mini semantic leg.
+// Cosine floor calibration for the starscribe-mini vocabgrow
+// semantic leg, structured docs (recalibrated 2026-12-21;
+// previously starscribe-mini raw docs, before that Ternlight mini).
+// Docs embed in structured atomic format through memory_format,
+// the production shape; queries stay raw.
 //
 // Measures, through the exact production path (TernlightEmbedder vectors
 // quantized to int8 with store::quantize_i8, cosine = int8 dot * scales,
@@ -22,6 +26,7 @@
 
 use memrie::embedder::{Embedder, TernlightEmbedder};
 use memrie::matcher;
+use memrie::memory_format;
 use memrie::store::quantize_i8;
 
 const DOCS: [&str; 20] = [
@@ -156,6 +161,10 @@ const DOMAINS: [(&str, &str); 20] = [
     ),
 ];
 
+fn structured(doc: &str) -> String {
+    memory_format::fact_embedding_texts(doc).join("\n")
+}
+
 fn quantized_cosine(embedder: &TernlightEmbedder, a: &str, b: &str) -> f64 {
     let va: Vec<f32> = embedder
         .embed(a)
@@ -209,7 +218,7 @@ fn main() {
     let mut positives = Vec::new();
     let mut short_positives = Vec::new();
     for (query, expected) in QUERIES {
-        let cos = quantized_cosine(&embedder, query, DOCS[expected]);
+        let cos = quantized_cosine(&embedder, query, &structured(DOCS[expected]));
         let tokens = matcher::tokenize(query).len();
         println!("pos cos={cos:.3} tokens={tokens} q={query:?}");
         positives.push(cos);
@@ -223,7 +232,7 @@ fn main() {
     for (i, (_, query)) in DOMAINS.iter().enumerate() {
         for offset in 1..=5 {
             let doc = DOMAINS[(i + offset) % DOMAINS.len()].0;
-            let cos = quantized_cosine(&embedder, query, doc);
+            let cos = quantized_cosine(&embedder, query, &structured(doc));
             negatives.push(cos);
             negative_pairs.push((cos, query, doc));
         }
@@ -245,7 +254,7 @@ fn main() {
             .join(" ");
         for offset in 1..=5 {
             let doc = DOMAINS[(i + offset) % DOMAINS.len()].0;
-            short_negatives.push(quantized_cosine(&embedder, &short, doc));
+            short_negatives.push(quantized_cosine(&embedder, &short, &structured(doc)));
         }
     }
 
@@ -253,7 +262,7 @@ fn main() {
     for (query, expected) in QUERIES {
         for (j, doc) in DOCS.iter().enumerate() {
             if j != expected {
-                in_domain.push(quantized_cosine(&embedder, query, doc));
+                in_domain.push(quantized_cosine(&embedder, query, &structured(doc)));
             }
         }
     }
@@ -262,7 +271,7 @@ fn main() {
     // (non-memory) language, a sanity check on the paraphrase fixture.
     let domain_positives: Vec<f64> = DOMAINS
         .iter()
-        .map(|(doc, query)| quantized_cosine(&embedder, query, doc))
+        .map(|(doc, query)| quantized_cosine(&embedder, query, &structured(doc)))
         .collect();
 
     println!();
@@ -312,8 +321,8 @@ fn main() {
     ] {
         println!(
             "cos={:.3}/{:.3} {text:?}",
-            quantized_cosine(&embedder, text, DOCS[0]),
-            quantized_cosine(&embedder, text, DOCS[3])
+            quantized_cosine(&embedder, text, &structured(DOCS[0])),
+            quantized_cosine(&embedder, text, &structured(DOCS[3]))
         );
     }
 }
