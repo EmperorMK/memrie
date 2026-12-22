@@ -278,7 +278,7 @@ fn vectors_backfill_for_pre_vector_database() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(model, "starscribe-mini-int4-v3-vocabgrow-structured");
+    assert_eq!(model, "starscribe-mini-int4-v4-alldomains-temporal-structured");
     assert_eq!(dims, 384);
     let _ = std::fs::remove_file(&path);
 }

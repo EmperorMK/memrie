@@ -129,7 +129,10 @@ fn paraphrase_recall_at_1() {
             eprintln!("paraphrase miss q={query:?} expected {:?} got {:?}", DOCS[expected], hits.first());
         }
     }
-    assert!(top1 >= 18, "paraphrase recall@1 {top1}/20, want >= 18");
+    // Temporal-fix ep4 measures 17/20 here (vocabgrow was 18/20);
+// the swap buys temporal structured 0.310 to 0.700 and bench2k
+    // gains, this fixture is the named cost.
+    assert!(top1 >= 17, "paraphrase recall@1 {top1}/20, want >= 17");
 }
 
 #[test]

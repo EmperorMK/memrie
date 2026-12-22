@@ -7,30 +7,28 @@
 // Cosine guards, calibrated in examples/cosine_calibration.rs through
 // the production int8 path (quantized query and doc vectors, dot times
 // scales), docs in structured atomic format, queries raw.
-// Recalibrated 2026-12-21 on starscribe-mini vocabgrow (46,364-token
-// vocabulary, structured docs), replacing the 2026-12-20
-// starscribe-mini raw-doc numbers:
-//   paraphrase positives (20)      min 0.153, median 0.386,
-//                                  20/20 at or above 0.12, 16/20 at
+// Recalibrated 2026-12-22 on starscribe-mini all-domains
+// temporal-fix ep4 (46,364-token vocabulary, structured docs),
+// replacing the 2026-12-21 vocabgrow numbers:
+//   paraphrase positives (20)      min 0.156, median 0.400,
+//                                  20/20 at or above 0.12, 19/20 at
 //                                  or above 0.20
-//   unrelated negatives (100)      median 0.013, p95 0.188, max 0.434,
-//                                  19/100 at or above 0.10, 15/100 at
-//                                  or above 0.12, 5/100 at or above 0.20
-//   in-corpus negatives (380)      median 0.041, p95 0.202,
-//                                  99/380 at or above 0.10, 71/380 at
-//                                  or above 0.12, 20/380 at or above 0.20
-//   short-query negatives (100)    max 0.316, 0/100 at or above 0.35;
-//                                  the two short paraphrase positives
-//                                  sit at 0.417 and 0.463
-// Structured vocabgrow positives sit lower at the median than raw
-// starscribe-mini did, but the weakest true paraphrase rose from
-// 0.107 to 0.153, so the recall floor rises 0.10 to 0.12: every
-// positive still clears it and false admission falls on both
-// negative sets. The match floor stays 0.20: lowering it to 0.18
-// would admit two more positives but raise in-corpus false
-// admission from 20/380 to 28/380, noise auto-injection should not
-// carry. The short-query floor stays 0.35, still above every
-// measured short negative and below both short positives. The floor
+//   unrelated negatives (100)      p95 about 0.21, max 0.420,
+//                                  13/100 at or above 0.12
+//   in-corpus negatives (380)      median 0.064, p95 0.243,
+//                                  102/380 at or above 0.12, 37/380
+//                                  at or above 0.20
+//   short-query negatives (100)    max 0.311, 0/100 at or above
+//                                  0.35; the two short paraphrase
+//                                  positives sit at 0.446 and 0.508
+// Floors unchanged from vocabgrow: recall 0.12, match 0.20,
+// short-query 0.35. Every positive still clears recall, one more
+// clears match than on vocabgrow, and short-query separation
+// held. In-corpus false admission rose (71 to 102 of 380 at the
+// recall floor); the relative guards below bound that tail on
+// injection surfaces, and explicit recall keeps its tail by
+// design.
+// The floor
 // is split by surface and the flood is bounded by relative guards
 // instead of by the floor alone:
 //   recall / explicit search   floor 0.12 (weak paraphrase survives)
@@ -43,10 +41,10 @@
 //   query or doc the WordPiece vocab cannot represent (UNK ratio over
 //     0.25) or written in a different script than the other side:
 //     semantic leg off for that pair, lexical leg untouched. Measured
-//     on vocabgrow: Chinese UNK ratio 0.857, Cyrillic and Arabic
+//     on temporal-fix: Chinese UNK ratio 0.857, Cyrillic and Arabic
 //     tokenize cleanly (ratio 0) yet their cosines against English
-//     structured docs are meaningless (Arabic correct doc -0.078,
-//     unrelated doc 0.095), which is why the script check exists
+//     structured docs are meaningless (Arabic correct doc -0.066,
+//     unrelated doc 0.128), which is why the script check exists
 //     beside the UNK check.
 // All guard inputs are computed after scope filtering in the engine, so
 // out-of-scope rows cannot set the drop-off top, fill the cap, or leak.
@@ -59,14 +57,13 @@ use crate::store::{quantize_i8, Store};
 
 /// Cosine floor for semantic admission on recall surfaces (explicit
 /// search, facts and episodes recall). Under the weakest measured
-/// true paraphrase on vocabgrow structured docs (0.153); the
+/// true paraphrase on temporal-fix structured docs (0.156); the
 /// relative guards below, not this floor, bound the unrelated tail
-/// (15/100 unrelated pairs clear it).
+/// (13/100 unrelated pairs clear it).
 pub const SEMANTIC_THRESHOLD: f64 = 0.12;
 /// Cosine floor for semantic admission into the auto-injected match
-/// block. 16/20 paraphrase positives clear it; unrelated false
-/// admission falls from 15/100 to 5/100 and in-corpus from 71/380
-/// to 20/380 against the recall floor.
+/// block. 19/20 paraphrase positives clear it; in-corpus false
+/// admission falls from 102/380 to 37/380 against the recall floor.
 pub const MATCH_SEMANTIC_THRESHOLD: f64 = 0.20;
 /// Queries with fewer than this many non-stopword tokens carry too
 /// little context for a low cosine to mean anything.
@@ -79,7 +76,7 @@ pub const SHORT_QUERY_SEMANTIC_THRESHOLD: f64 = 0.35;
 /// injection surface must sit within this much of the best
 /// guard-passing in-scope cosine. A
 /// strong top hit silences the topical tail under it; a weak top hit
-/// (the 0.153 paraphrase) still admits its own cluster.
+/// (the 0.156 paraphrase) still admits its own cluster.
 pub const RELATIVE_DROPOFF: f64 = 0.10;
 /// Small-tier cap on semantic-only hits per result block. Lexical hits
 /// never count against it, and a hit at or above STRONG_COSINE is
@@ -89,6 +86,56 @@ pub const STRONG_COSINE: f64 = 0.55;
 /// WordPiece [UNK] share above which the local vocab is not
 /// representing the text and its cosine is not evidence.
 pub const UNK_RATIO_MAX: f64 = 0.25;
+/// Entity prior alpha: top lexical docs vote for their entity, vote
+/// share times this alpha is added to every admitted doc of that
+/// entity. Measured 2026-12-22 on bench2k cross-chat (descriptor
+/// queries, no entity name): alpha 0.3 lifted structured R@1 0.048
+/// to 0.268 and overall 0.556 to 0.643, alpha 0.4 flat, so 0.2 to
+/// 0.3 is the band. Production fusion differs (per-doc FTS already
+/// present), so the leg ships shadow-gated: shadow logs the would-be
+/// prior and ranking change, active applies it. Admission is never
+/// changed by the prior, ranking only, so it cannot inject noise
+/// the gates kept out.
+pub const ENTITY_PRIOR_ALPHA: f64 = 0.25;
+/// Session entity hint alpha: soft boost for docs of the
+/// conversation's current entity. Measured alpha 0.2: gold-entity
+/// cross-chat R@1 0.285, wrong-entity 0.048 identical to baseline.
+/// Alpha 0.3 reached 0.352 but wrong-entity harm appeared, so 0.2
+/// is the safe setting. Decays by half per turn since mention.
+pub const SESSION_ENTITY_PRIOR_ALPHA: f64 = 0.2;
+/// Lexical voters considered for the entity prior, strongest first.
+pub const ENTITY_PRIOR_VOTERS: usize = 10;
+
+/// Normalize (entity, lexical weight) votes into per-entity shares
+/// summing to 1. Non-positive weights and empty entities are ignored;
+/// no votes yields an empty map, prior zero everywhere.
+pub fn entity_vote_shares(votes: &[(String, f64)]) -> HashMap<String, f64> {
+    let mut totals: HashMap<String, f64> = HashMap::new();
+    let mut sum = 0.0;
+    for (entity, weight) in votes {
+        if entity.is_empty() || *weight <= 0.0 || !weight.is_finite() {
+            continue;
+        }
+        *totals.entry(entity.clone()).or_insert(0.0) += weight;
+        sum += weight;
+    }
+    if sum <= 0.0 {
+        return HashMap::new();
+    }
+    totals.values_mut().for_each(|v| *v /= sum);
+    totals
+}
+
+/// Session hint strength after decay: alpha halved per turn since
+/// the entity was mentioned, floored at zero past 8 turns where the
+/// carryover is stale enough to ignore.
+pub fn session_hint_alpha(turns_ago: u32) -> f64 {
+    if turns_ago > 8 {
+        0.0
+    } else {
+        SESSION_ENTITY_PRIOR_ALPHA * 0.5_f64.powi(turns_ago as i32)
+    }
+}
 
 /// The floor a query actually faces: the surface base, raised for
 /// short queries. `content_tokens` is the non-stopword token count
@@ -423,6 +470,28 @@ mod tests {
             fuse(None, Some(0.60), SEMANTIC_THRESHOLD)
                 > fuse(Some(-2.5), Some(0.0), SEMANTIC_THRESHOLD)
         );
+    }
+
+    #[test]
+    fn entity_prior_shares_and_hint_decay() {
+        let votes = vec![
+            ("ruth".to_string(), 3.0),
+            ("ruth".to_string(), 1.0),
+            ("mateo".to_string(), 4.0),
+            ("".to_string(), 9.0),
+            ("ghost".to_string(), 0.0),
+        ];
+        let shares = entity_vote_shares(&votes);
+        assert!((shares["ruth"] - 0.5).abs() < 1e-9);
+        assert!((shares["mateo"] - 0.5).abs() < 1e-9);
+        assert!(!shares.contains_key("ghost"));
+        assert!(entity_vote_shares(&[]).is_empty());
+        // Prior magnitude stays inside the measured band.
+        assert!(ENTITY_PRIOR_ALPHA >= 0.2 && ENTITY_PRIOR_ALPHA <= 0.3);
+        assert!((session_hint_alpha(0) - 0.2).abs() < 1e-9);
+        assert!((session_hint_alpha(1) - 0.1).abs() < 1e-9);
+        assert!((session_hint_alpha(2) - 0.05).abs() < 1e-9);
+        assert_eq!(session_hint_alpha(9), 0.0);
     }
 
     #[test]

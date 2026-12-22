@@ -251,8 +251,9 @@ pub struct Engine {
     /// Shadow gates for the next-four legs: "shadow" logs what the
     /// leg would add or change with zero injection change, "active"
     /// lets it affect ranking. Env MEMRIE_EDGE_MODE,
-    /// MEMRIE_ALIAS_MODE, MEMRIE_FEEDBACK_MODE; default shadow.
-    modes: Mutex<(String, String, String)>,
+    /// MEMRIE_ALIAS_MODE, MEMRIE_FEEDBACK_MODE,
+    /// MEMRIE_ENTITY_PRIOR_MODE; default shadow.
+    modes: Mutex<(String, String, String, String)>,
     shadow_edge_hits: Mutex<Vec<Value>>,
 }
 
@@ -565,6 +566,7 @@ impl Engine {
                 leg_mode("MEMRIE_EDGE_MODE"),
                 leg_mode("MEMRIE_ALIAS_MODE"),
                 leg_mode("MEMRIE_FEEDBACK_MODE"),
+                leg_mode("MEMRIE_ENTITY_PRIOR_MODE"),
             )),
             shadow_edge_hits: Mutex::new(Vec::new()),
         })
@@ -578,11 +580,28 @@ impl Engine {
     /// "active" is shadow.
     pub fn set_leg_modes(&self, edge: &str, alias: &str, feedback: &str) {
         let norm = |m: &str| if m == "active" { "active".to_string() } else { "shadow".to_string() };
-        *self.modes.lock().unwrap() = (norm(edge), norm(alias), norm(feedback));
+        let mut modes = self.modes.lock().unwrap();
+        modes.0 = norm(edge);
+        modes.1 = norm(alias);
+        modes.2 = norm(feedback);
     }
 
     pub fn leg_modes(&self) -> (String, String, String) {
-        self.modes.lock().unwrap().clone()
+        let modes = self.modes.lock().unwrap();
+        (modes.0.clone(), modes.1.clone(), modes.2.clone())
+    }
+
+    /// Entity prior gate, same shadow pattern as alias expansion:
+    /// shadow logs the vote shares and would-be ranking change with
+    /// zero score change, active adds the prior. Anything but
+    /// "active" is shadow. Env MEMRIE_ENTITY_PRIOR_MODE.
+    pub fn set_entity_prior_mode(&self, mode: &str) {
+        self.modes.lock().unwrap().3 =
+            if mode == "active" { "active".to_string() } else { "shadow".to_string() };
+    }
+
+    pub fn entity_prior_mode(&self) -> String {
+        self.modes.lock().unwrap().3.clone()
     }
 
     fn shadow_log(&self, leg: &str, scope: &str, payload: &Value) {
@@ -1641,6 +1660,11 @@ struct Candidate {
     /// claims); None means chunk the seed raw (notes, episodes).
     embed_texts: Option<Vec<String>>,
     media: Option<MediaRef>,
+    /// Normalized entity this doc is about (claims only, parsed
+    /// from the structured ENTITY line, generic "user" excluded),
+    /// for the entity prior vote and session hint. Notes and
+    /// episodes carry None: long documents, not atomic facts.
+    entity: Option<String>,
     decay_demoted: bool,
     valid_from: Option<i64>,
     valid_to: Option<i64>,
@@ -1699,6 +1723,12 @@ fn claim_candidate(
     valid_to: Option<i64>,
 ) -> Candidate {
     let embed_texts = memory_format::claim_embedding_texts(&kind, key.as_deref(), &text, &status);
+    let entity = embed_texts.first().and_then(|unit| {
+        unit.lines()
+            .find_map(|line| line.strip_prefix("ENTITY:"))
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty() && e != "user")
+    });
     Candidate {
         kind: "claim".to_string(),
         display_kind: kind,
@@ -1719,6 +1749,7 @@ fn claim_candidate(
         opened,
         recorded_at,
         media,
+        entity,
         decay_demoted,
         valid_from,
         valid_to,
@@ -1765,6 +1796,7 @@ fn note_candidate(
         opened,
         recorded_at: updated_at,
         media: None,
+        entity: None,
         decay_demoted: false,
         valid_from: None,
         valid_to: None,
@@ -1817,6 +1849,7 @@ fn episode_candidate(
         opened,
         recorded_at,
         media: None,
+        entity: None,
         decay_demoted: false,
         valid_from: None,
         valid_to: None,
@@ -1904,11 +1937,14 @@ fn placeholders(vis: &[String]) -> String {
     vis.iter().map(|_| "?").collect::<Vec<_>>().join(",")
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct SearchOpts {
     include_superseded: bool,
     as_of: Option<i64>,
     include_forgotten: bool,
+    /// Session entity hint: (entity, turns since mention). Soft
+    /// prior alpha 0.2 decayed by half per turn, ranking only.
+    entity_hint: Option<(String, u32)>,
 }
 
 fn claim_status_filter(opts: &SearchOpts) -> String {
@@ -2246,6 +2282,11 @@ pub struct MatchHit {
     pub valid_to: Option<i64>,
     pub historical: bool,
     pub leg: String,
+    /// Normalized entity this hit is about (claims only, generic
+    /// "user" excluded); null for notes and episodes. Lets the
+    /// harness carry a session entity hint for pronoun follow-ups
+    /// without guessing names from user text.
+    pub entity: Option<String>,
 }
 
 impl Engine {
@@ -2266,8 +2307,28 @@ impl Engine {
         shown: &[String],
         session: Option<&str>,
     ) -> Value {
+        self.match_query_ctx_hint(query, scope, tier, shown, session, None)
+    }
+
+    /// Match with a session entity hint: the conversation's current
+    /// entity and turns since it was mentioned. Soft prior alpha
+    /// 0.2 decayed by half per turn, ranking only, gated by the
+    /// entity prior shadow mode like the lexical vote.
+    pub fn match_query_ctx_hint(
+        &self,
+        query: &str,
+        scope: &str,
+        tier: &str,
+        shown: &[String],
+        session: Option<&str>,
+        entity_hint: Option<(&str, u32)>,
+    ) -> Value {
         let budget = tier_budget(tier);
-        let hits = self.search(query, scope, tier, budget.match_limit * 4, SearchOpts::default(), session);
+        let opts = SearchOpts {
+            entity_hint: entity_hint.map(|(e, t)| (e.trim().to_lowercase(), t)),
+            ..SearchOpts::default()
+        };
+        let hits = self.search(query, scope, tier, budget.match_limit * 4, opts, session);
         let shown_set: HashSet<&str> = shown.iter().map(|s| s.as_str()).collect();
         let mut picked: Vec<MatchHit> = Vec::new();
         let mut used = 0usize;
@@ -2351,8 +2412,29 @@ impl Engine {
         history: bool,
         session: Option<&str>,
     ) -> Value {
+        self.recall_ctx_hint(query, scope, tier, as_of, history, session, None)
+    }
+
+    /// Recall with a session entity hint, same soft prior and
+    /// shadow gate as match_query_ctx_hint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recall_ctx_hint(
+        &self,
+        query: &str,
+        scope: &str,
+        tier: &str,
+        as_of: Option<i64>,
+        history: bool,
+        session: Option<&str>,
+        entity_hint: Option<(&str, u32)>,
+    ) -> Value {
         let budget = tier_budget(tier);
-        let opts = SearchOpts { include_superseded: true, as_of, include_forgotten: history };
+        let opts = SearchOpts {
+            include_superseded: true,
+            as_of,
+            include_forgotten: history,
+            entity_hint: entity_hint.map(|(e, t)| (e.trim().to_lowercase(), t)),
+        };
         let hits = self.search(query, scope, tier, budget.recall_limit, opts, session);
         self.bump_counters(&hits, "opened");
         self.log_retrieval(&hits, scope, session, "opened");
@@ -2756,6 +2838,44 @@ impl Engine {
             pending.push((cand, raw, lexical_admitted, cosine, entity));
         }
 
+        // Entity prior: strongest lexical docs vote for their
+        // entity, vote share transfers sibling evidence to every
+        // admitted doc of that entity (descriptor queries name no
+        // entity, the sibling doc carrying the rare descriptor
+        // words votes for the gold doc that answers). Session hint
+        // adds its decayed alpha for the hinted entity. Ranking
+        // only, admission untouched. Shadow mode logs, score stands.
+        let canon = |e: &str, map: &HashMap<String, String>| {
+            map.get(e).cloned().unwrap_or_else(|| e.to_string())
+        };
+        let alias_map = if self.leg_modes().1 == "active" {
+            self.confirmed_alias_map(scope)
+        } else {
+            HashMap::new()
+        };
+        let mut voters: Vec<(&Candidate, f64)> = pending
+            .iter()
+            .filter(|(cand, raw, _, _, _)| cand.entity.is_some() && *raw > 0.0)
+            .map(|(cand, raw, _, _, _)| (cand, *raw))
+            .collect();
+        voters.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        voters.truncate(hybrid::ENTITY_PRIOR_VOTERS);
+        let votes: Vec<(String, f64)> = voters
+            .iter()
+            .map(|(cand, raw)| {
+                (
+                    canon(cand.entity.as_deref().unwrap_or_default(), &alias_map),
+                    matcher::lexical_rank_score(*raw),
+                )
+            })
+            .collect();
+        let entity_shares = hybrid::entity_vote_shares(&votes);
+        let hint = opts.entity_hint.as_ref().map(|(entity, turns)| {
+            (canon(entity, &alias_map), hybrid::session_hint_alpha(*turns))
+        });
+        let prior_active = self.entity_prior_mode() == "active";
+        let mut shadow_prior_hits: Vec<Value> = Vec::new();
+
         let mut hits: Vec<(MatchHit, bool)> = Vec::new();
         for (cand, raw, lexical_admitted, cosine, entity_hit) in pending {
             // Semantic admission: at or above the surface floor, within
@@ -2809,6 +2929,28 @@ impl Engine {
                     "multiplier": feedback, "score": score,
                 }));
             }
+            let prior = cand.entity.as_deref().map_or(0.0, |entity| {
+                let entity = canon(entity, &alias_map);
+                let vote = hybrid::ENTITY_PRIOR_ALPHA
+                    * entity_shares.get(&entity).copied().unwrap_or(0.0);
+                let session = hint
+                    .as_ref()
+                    .filter(|(hinted, _)| *hinted == entity)
+                    .map(|(_, alpha)| *alpha)
+                    .unwrap_or(0.0);
+                vote + session
+            });
+            if prior > 0.001 {
+                if prior_active {
+                    score += prior;
+                } else {
+                    shadow_prior_hits.push(json!({
+                        "memory_kind": cand.kind, "memory_id": cand.id,
+                        "entity": cand.entity, "prior": prior,
+                        "score": score, "would_score": score + prior,
+                    }));
+                }
+            }
             let leg = if entity_hit {
                 "entity"
             } else if !lexical_admitted {
@@ -2836,11 +2978,19 @@ impl Engine {
                     valid_to: cand.valid_to,
                     historical: opts.as_of.is_some(),
                     leg,
+                    entity: cand.entity.clone(),
                 },
                 !lexical_admitted,
             ));
         }
 
+        if !shadow_prior_hits.is_empty() {
+            self.shadow_log("entity_prior", scope, &json!({
+                "shares": entity_shares,
+                "hint": hint.as_ref().map(|(e, a)| json!({ "entity": e, "alpha": a })),
+                "would_boost": shadow_prior_hits,
+            }));
+        }
         // Annotate undetermined among claim hits.
         let mut claims: Vec<Claim> = hits
             .iter()
@@ -2979,6 +3129,7 @@ impl Engine {
                             valid_to: cand.valid_to,
                             historical: opts.as_of.is_some(),
                             leg: "edge".to_string(),
+                            entity: cand.entity.clone(),
                         });
                     }
                 }
@@ -4266,6 +4417,33 @@ impl Engine {
         }
     }
 
+    /// Confirmed alias to canonical map, visible scopes only.
+    /// Used to canonicalize entity prior votes and session hints
+    /// when alias mode is active.
+    fn confirmed_alias_map(&self, scope: &str) -> HashMap<String, String> {
+        let vis = visible_scopes(scope);
+        let ph = placeholders(&vis);
+        let c = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT a.alias_key, e.canonical FROM entity_aliases a
+             JOIN entities e ON e.id = a.entity_id
+             WHERE a.scope IN ({ph}) AND a.status='confirmed'"
+        );
+        let args: Vec<&dyn rusqlite::ToSql> =
+            vis.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let mut out = HashMap::new();
+        if let Ok(mut stmt) = c.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(args.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (alias, canonical) in rows.filter_map(|r| r.ok()) {
+                    out.insert(alias, canonical);
+                }
+            }
+        }
+        out
+    }
+
     /// Confirmed-alias expansion for query entity keys, visible
     /// scopes only. Shadow mode logs what would expand, returns
     /// nothing, so injection is unchanged until the precision gate.
@@ -4944,7 +5122,7 @@ impl Engine {
             "aliases_candidate": count("SELECT COUNT(*) FROM entity_aliases WHERE status='candidate'"),
             "retrieval_events": count("SELECT COUNT(*) FROM retrieval_events"),
             "shadow_events": count("SELECT COUNT(*) FROM shadow_events"),
-            "leg_modes": { "edge": self.leg_modes().0, "alias": self.leg_modes().1, "feedback": self.leg_modes().2 },
+            "leg_modes": { "edge": self.leg_modes().0, "alias": self.leg_modes().1, "feedback": self.leg_modes().2, "entity_prior": self.entity_prior_mode() },
             "db_path": self.path,
             "protocol": PROTOCOL_VERSION,
         })
@@ -5002,7 +5180,7 @@ impl Engine {
                 "aliases_candidate": c.query_row("SELECT COUNT(*) FROM entity_aliases WHERE status='candidate'", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
                 "retrieval_events": c.query_row("SELECT COUNT(*) FROM retrieval_events", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
                 "shadow_events": c.query_row("SELECT COUNT(*) FROM shadow_events", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
-                "leg_modes": { "edge": self.leg_modes().0, "alias": self.leg_modes().1, "feedback": self.leg_modes().2 },
+                "leg_modes": { "edge": self.leg_modes().0, "alias": self.leg_modes().1, "feedback": self.leg_modes().2, "entity_prior": self.entity_prior_mode() },
             },
             "tiers": [tier_budget("small"), tier_budget("standard"), tier_budget("large")],
         })

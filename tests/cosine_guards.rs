@@ -104,16 +104,17 @@ const POOL: [&str; 20] = [
 
 #[test]
 fn weak_paraphrase_clears_recall_floor_not_match_floor() {
-    // Measured cosine 0.184 on vocabgrow structured docs: a weak true paraphrase.
+    // Measured cosine 0.156 on temporal-fix structured docs: the
+    // weakest true paraphrase, between recall and match floors.
     let e = engine();
     claim(
         &e,
-        "Project deadline moved to Friday, client wants delivery earlier",
+        "Bond memory file carries standing user facts and rules",
     );
-    let query = "when must the work be handed over now";
+    let query = "where do permanent facts about the person live";
     let recalled = e.recall(query, "owner", "standard");
     assert!(
-        hit_texts(&recalled).iter().any(|t| t.contains("deadline")),
+        hit_texts(&recalled).iter().any(|t| t.contains("Bond")),
         "recall floor must keep the weak paraphrase: {recalled}"
     );
     let matched = e.match_query(query, "owner", "standard", &[]);

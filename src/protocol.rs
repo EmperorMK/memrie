@@ -26,6 +26,21 @@ fn scope_of(p: &Value) -> &str {
     let sc = s(p, "scope");
     if sc.is_empty() { "owner" } else { sc }
 }
+
+/// Optional session entity hint: entity_hint names the
+/// conversation's current entity, entity_hint_turns_ago decays it.
+fn entity_hint_of<'a>(p: &'a Value) -> Option<(&'a str, u32)> {
+    let entity = p.get("entity_hint").and_then(|v| v.as_str())?;
+    if entity.trim().is_empty() {
+        return None;
+    }
+    let turns = p
+        .get("entity_hint_turns_ago")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    Some((entity, turns))
+}
 fn tier_of(p: &Value) -> &str {
     let t = s(p, "tier");
     if t.is_empty() { "standard" } else { t }
@@ -148,12 +163,13 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
             engine.set_bond_manual(scope_of(p), s(p, "text"));
             Ok(json!({ "ok": true, "scope": scope_of(p) }))
         }
-        "match" => Ok(engine.match_query_ctx(
+        "match" => Ok(engine.match_query_ctx_hint(
             s(p, "query"),
             scope_of(p),
             tier_of(p),
             &shown_of(p),
             p.get("session").and_then(|v| v.as_str()),
+            entity_hint_of(p),
         )),
         "hot_delta" => Ok(engine.hot_delta(
             scope_of(p),
@@ -171,13 +187,14 @@ pub fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value, Strin
             }
             Ok(engine.forget(scope_of(p), target))
         }
-        "recall" => Ok(engine.recall_ctx(
+        "recall" => Ok(engine.recall_ctx_hint(
             s(p, "query"),
             scope_of(p),
             tier_of(p),
             p.get("as_of").and_then(|v| v.as_i64()),
             p.get("history").and_then(|v| v.as_bool()).unwrap_or(false),
             p.get("session").and_then(|v| v.as_str()),
+            entity_hint_of(p),
         )),
         "timeline" => Ok(engine.timeline(scope_of(p), s(p, "key"))),
         "feedback" => Ok(engine.feedback(

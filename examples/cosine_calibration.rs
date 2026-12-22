@@ -1,5 +1,5 @@
-// Cosine floor calibration for the starscribe-mini vocabgrow
-// semantic leg, structured docs (recalibrated 2026-12-21;
+// Cosine floor calibration for the starscribe-mini all-domains temporal-fix ep4
+// semantic leg, structured docs (recalibrated 2026-12-22;
 // previously starscribe-mini raw docs, before that Ternlight mini).
 // Docs embed in structured atomic format through memory_format,
 // the production shape; queries stay raw.
